@@ -31,15 +31,15 @@ La pestaña **Resumen → Fiabilidad del análisis** indica en cada partido qué
 
 ## 2. Uso con Google Colab (gratis, sin instalar nada)
 
-1. En Google Drive crea la carpeta `TacticaAI` y sube `tactica-ai.zip`.
-2. Dentro de esa carpeta crea `videos` y copia ahí tus partidos.
-3. Abre `TacticaAI_Colab.ipynb` en Colab y elige **Entorno de ejecución → Cambiar tipo → GPU T4**.
-4. Ejecuta las celdas en orden. La última imprime un enlace: ábrelo.
-5. Pulsa «Crear cuenta de club» e importa el vídeo desde la lista.
-6. **Calibra**: elige un punto en el plano y haz clic en ese mismo punto de la imagen. Hacen falta como mínimo 4 puntos, pero lo mejor es marcar entre 6 y 8 repartidos (esquinas, áreas, medio campo). Pulsa «Comprobar»: las líneas verdes tienen que coincidir con las del campo.
-7. Elige el tipo de cámara y pulsa **Analizar**. Para una primera prueba, analiza solo 10 minutos con los campos «Desde» y «Hasta».
+**Configuración (una sola vez):**
+1. En Drive crea `TacticaAI/videos` y mete ahí los partidos. Sube `TacticaAI_Colab.ipynb` a `TacticaAI` y ábrelo con Colaboratory.
+2. *Entorno de ejecución → Cambiar tipo de entorno → T4 GPU*.
+3. Icono de la llave 🔑 (barra izquierda) → añade los secretos `GITHUB_TOKEN` (token de solo lectura del repositorio) y `ROBOFLOW_API_KEY` (roboflow.com → Settings → API Keys). Activa «Acceso desde el cuaderno».
+4. Ejecuta la celda 1 y después la de **Modelo del campo** (~1 h, solo esta vez).
 
-Tiempo aproximado con una T4: entre 1 y 2 horas por partido de 90 minutos con la configuración completa (8 análisis por segundo y búsqueda del balón por teselas). Los resultados se guardan en tu Drive. Si Colab se desconecta, vuelve a ejecutar las celdas y el análisis se reanuda solo.
+**Cada uso:** celda 1 (descarga la última versión de la app desde GitHub) y celda 2 (arranca la app, da el enlace y muestra el progreso). Deja la celda 2 en marcha y la pestaña abierta mientras se analiza.
+
+El vídeo se analiza en bloques de 5 minutos que se guardan en Drive: si Colab se desconecta, vuelve a ejecutar las celdas 1 y 2 y el análisis continúa donde se quedó. Si la web dice «No avanza desde hace X min», es eso.
 
 Puedes probar la app sin vídeo con el botón **«Crear partido demo»**.
 
