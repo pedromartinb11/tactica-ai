@@ -13,7 +13,10 @@ try:
 except Exception:
     key = os.environ.get("ROBOFLOW_API_KEY")
 if not key:
-    sys.exit("Falta la clave: icono de la llave 🔑 (izquierda) → Añadir secreto → nombre ROBOFLOW_API_KEY")
+    from getpass import getpass
+    key = getpass("Pega tu Private API Key de Roboflow (roboflow.com → Settings → API Keys) y pulsa Intro: ").strip()
+if not key:
+    sys.exit("Sin clave de Roboflow no se puede descargar el dataset del campo.")
 subprocess.run("pip install -q roboflow pyyaml", shell=True, check=True)
 subprocess.run([sys.executable, "/content/tactica-ai/scripts/train_pitch_model.py", "--api-key", key, "--out", out],
                check=True)
