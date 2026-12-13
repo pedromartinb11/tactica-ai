@@ -34,7 +34,7 @@ La pestaña **Resumen → Fiabilidad del análisis** indica en cada partido qué
 **Configuración (una sola vez):**
 1. En Drive crea `TacticaAI/videos` y mete ahí los partidos. Sube `TacticaAI_Colab.ipynb` a `TacticaAI` y ábrelo con Colaboratory.
 2. *Entorno de ejecución → Cambiar tipo de entorno → T4 GPU*.
-3. Icono de la llave 🔑 (barra izquierda) → añade los secretos `GITHUB_TOKEN` (token de solo lectura del repositorio) y `ROBOFLOW_API_KEY` (roboflow.com → Settings → API Keys). Activa «Acceso desde el cuaderno».
+3. Icono de la llave 🔑 (barra izquierda) → añade los secretos `GITHUB_TOKEN` (solo si el repositorio es privado) y `ROBOFLOW_API_KEY` (roboflow.com → Settings → API Keys). Activa «Acceso desde el cuaderno».
 4. Ejecuta la celda 1 y después la de **Modelo del campo** (~1 h, solo esta vez).
 
 **Cada uso:** celda 1 (descarga la última versión de la app desde GitHub) y celda 2 (arranca la app, da el enlace y muestra el progreso). Deja la celda 2 en marcha y la pestaña abierta mientras se analiza.
