@@ -1,0 +1,11 @@
+ultralytics>=8.3
+numpy>=1.26
+opencv-python-headless>=4.9
+scikit-learn>=1.4
+scipy>=1.11
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+# pruebas
+pytest>=8
+httpx>=0.27

@@ -1,0 +1,22 @@
+# Despliegue en un servidor con GPU NVIDIA:  docker compose up -d
+# La web y el worker van separados: la web sigue respondiendo mientras la GPU analiza.
+services:
+  web:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      TACTICA_EMBEDDED_WORKER: "0"
+    volumes: ["./data:/data"]
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["python", "-m", "tactica.worker"]
+    environment:
+      TACTICA_WEIGHTS: ${TACTICA_WEIGHTS:-yolo11m.pt}
+    volumes: ["./data:/data"]
+    restart: unless-stopped
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]

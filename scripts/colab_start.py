@@ -1,0 +1,103 @@
+"""Arranque en Google Colab (lo ejecuta el cuaderno con %run). Vive en el repositorio, así que
+cualquier mejora del arranque llega sola con cada actualización, sin tocar el cuaderno.
+
+Hace: instalar dependencias (solo si han cambiado) · arrancar la app · crear el enlace público
+· y quedarse vigilando: muestra el progreso de los análisis y mantiene viva la sesión de Colab.
+"""
+import hashlib
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+
+APP = "/content/tactica-ai"
+BASE = os.environ.get("TACTICA_BASE", "/content/drive/MyDrive/TacticaAI")
+
+
+def sh(cmd: str):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+
+
+def install():
+    req = open(f"{APP}/requirements.txt", "rb").read()
+    tag = f"/content/.req_{hashlib.md5(req).hexdigest()[:8]}"
+    if not os.path.exists(tag):
+        print("📦 Instalando dependencias (~2 min la primera vez)…")
+        r = sh(f"pip install -q -r {APP}/requirements.txt && apt-get -qq install -y ffmpeg")
+        if r.returncode != 0:
+            print(r.stdout[-2000:], r.stderr[-2000:])
+            sys.exit("❌ Falló la instalación")
+        open(tag, "w").close()
+
+
+def env():
+    for d in ("videos", "datos", "modelos"):
+        os.makedirs(f"{BASE}/{d}", exist_ok=True)
+    os.environ["TACTICA_DATA"] = f"{BASE}/datos"
+    os.environ["TACTICA_IMPORT_DIR"] = f"{BASE}/videos"
+    os.environ["TACTICA_SQLITE_WAL"] = "0"
+    if os.path.exists(f"{BASE}/modelos/campo.pt"):
+        os.environ["TACTICA_PITCH_WEIGHTS"] = f"{BASE}/modelos/campo.pt"
+        print("✅ Detección automática del campo activada")
+    else:
+        print("ℹ️  Sin modelo del campo: ejecuta la celda «Modelo del campo» una vez para activarlo")
+    if os.path.exists(f"{BASE}/modelos/futbol.pt"):
+        os.environ["TACTICA_WEIGHTS"] = f"{BASE}/modelos/futbol.pt"
+        print("✅ Detector de fútbol propio activado")
+
+
+def start():
+    sh("pkill -f 'uvicorn tactica.api' ; pkill -f cloudflared")
+    time.sleep(1)
+    subprocess.Popen(f"cd {APP} && uvicorn tactica.api:app --host 0.0.0.0 --port 8000 > /content/server.log 2>&1",
+                     shell=True, env=os.environ.copy())
+    if not os.path.exists("/content/cloudflared"):
+        sh("wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 "
+           "-O /content/cloudflared && chmod +x /content/cloudflared")
+    subprocess.Popen("/content/cloudflared tunnel --url http://localhost:8000 > /content/tunnel.log 2>&1", shell=True)
+    for _ in range(60):
+        time.sleep(1)
+        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", open("/content/tunnel.log").read())
+        if m:
+            return m.group(0)
+    return None
+
+
+def watch(url):
+    """Bucle de vigilancia: mientras esta celda está en marcha, Colab no da la sesión por inactiva."""
+    from IPython.display import HTML, clear_output, display
+    db = f"{BASE}/datos/tactica.db"
+    while True:
+        clear_output(wait=True)
+        display(HTML(f'<h3>👉 <a href="{url}" target="_blank">{url}</a></h3>'
+                     '<p>Deja esta celda en marcha y la pestaña abierta mientras analizas. '
+                     'Para parar la app: botón ■ de la celda.</p>'))
+        try:
+            con = sqlite3.connect(db, timeout=5)
+            rows = con.execute("SELECT title, status, progress, message FROM matches "
+                               "WHERE status IN ('queued','processing') ORDER BY updated").fetchall()
+            con.close()
+        except Exception:
+            rows = []
+        if rows:
+            for title, status, prog, msg in rows:
+                print(f"⏳ {title}: {status} · {100 * (prog or 0):.0f}% · {msg}")
+        else:
+            print("Sin análisis en marcha.", time.strftime("%H:%M"))
+        if sh("pgrep -f 'uvicorn tactica.api'").returncode != 0:
+            print("❌ La app se ha parado. Últimas líneas del registro:")
+            print(open("/content/server.log").read()[-3000:])
+            return
+        time.sleep(60)
+
+
+install()
+env()
+url = start()
+if not url:
+    print("❌ No se pudo crear el enlace. Registro:", open("/content/tunnel.log").read()[-1500:])
+else:
+    print("La primera vez: «Crear cuenta de club». Los vídeos de TacticaAI/videos aparecen en «Importar».")
+    watch(url)

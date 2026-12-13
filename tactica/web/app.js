@@ -1,0 +1,601 @@
+/* TácticaAI — interfaz web (sin dependencias). */
+"use strict";
+
+const PHASE = {
+  salida: "Salida de balón", construccion: "Construcción", ultimo_tercio: "Último tercio",
+  transicion_ofensiva: "Transición ofensiva", abp_ofensiva: "ABP ofensiva",
+  bloque_alto: "Bloque alto / presión", bloque_medio: "Bloque medio", bloque_bajo: "Bloque bajo",
+  transicion_defensiva: "Transición defensiva", abp_defensiva: "ABP defensiva",
+};
+const OFF = ["salida", "construccion", "ultimo_tercio", "transicion_ofensiva", "abp_ofensiva"];
+const DEF = ["bloque_alto", "bloque_medio", "bloque_bajo", "transicion_defensiva", "abp_defensiva"];
+const OUTCOME = {
+  gol: "Gol", tiro: "Tiro", perdida: "Pérdida", fuera: "Fuera", progresa: "Progresa", continua: "Continúa",
+  gol_concedido: "Gol en contra", tiro_concedido: "Tiro en contra", recupera: "Recupera", falta: "Falta",
+  sin_recuperar: "Sin recuperar",
+};
+const GOOD = new Set(["gol", "tiro", "progresa", "recupera"]);
+const BAD = new Set(["perdida", "gol_concedido", "tiro_concedido"]);
+const EV = {
+  pass: "Pase", shot: "Tiro", goal: "Gol", loss: "Pérdida", recovery: "Recuperación", foul: "Falta",
+  set_piece: "Balón parado", dribble: "Regate", carry: "Conducción", ball_out: "Balón fuera",
+  card: "Tarjeta", save: "Parada", note: "Nota",
+};
+const SP = { corner: "Córner", free_kick: "Tiro libre", throw_in: "Saque de banda", goal_kick: "Saque de puerta",
+  kick_off: "Saque de centro", penalty: "Penalti" };
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const mmss = t => { t = Math.max(0, t || 0); const m = Math.floor(t / 60), s = Math.floor(t % 60); return `${m}:${String(s).padStart(2, "0")}`; };
+const rgb = c => `rgb(${c[0]},${c[1]},${c[2]})`;
+
+function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) { return null; } }
+
+const App = {
+  token: store("tactica_token"), user: null, match: null, result: null, tab: "resumen", poll: null,
+  landmarks: null, calib: { t: 0, points: [], sel: null },
+
+  async api(path, opts = {}) {
+    const headers = opts.headers || {};
+    if (this.token) headers.Authorization = "Bearer " + this.token;
+    if (opts.json !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
+    const r = await fetch(path, { ...opts, headers });
+    if (r.status === 401) { this.logout(); throw new Error("Sesión caducada"); }
+    if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch (e) {} throw new Error(typeof m === "string" ? m : JSON.stringify(m)); }
+    return opts.raw ? r : r.json();
+  },
+  toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(this._tt); this._tt = setTimeout(() => t.classList.remove("show"), 2800); },
+  logout() { this.token = null; store("tactica_token", null); this.go("auth"); },
+
+  async init() {
+    if (!this.token) return this.go("auth");
+    try { this.user = await this.api("/api/me"); } catch (e) { return; }
+    $("#who").innerHTML = `${esc(this.user.club)} · ${esc(this.user.email)} <button class="small" onclick="App.logout()">Salir</button>`;
+    const h = location.hash.match(/#m(\d+)/);
+    if (h) this.openMatch(+h[1]); else this.go("matches");
+  },
+
+  go(view) {
+    clearInterval(this.poll);
+    if (view === "auth") return this.renderAuth();
+    if (view === "matches") { location.hash = ""; return this.renderMatches(); }
+  },
+
+  /* ---------------- autenticación ---------------- */
+  renderAuth() {
+    $("#who").innerHTML = "";
+    $("#view").innerHTML = `<div class="auth card">
+      <h1>Bienvenido</h1><p class="sub">Análisis táctico automático de partidos a partir de vídeo.</p>
+      <div class="tabs"><button class="on" id="tl">Entrar</button><button id="tr">Crear cuenta de club</button></div>
+      <form id="af">
+        <div id="regf" hidden><label>Club</label><input name="club" placeholder="AD Alcorcón Juvenil"><label>Tu nombre</label><input name="name"></div>
+        <label>Email</label><input name="email" type="email" required>
+        <label>Contraseña</label><input name="password" type="password" required minlength="8">
+        <div class="row" style="margin-top:16px"><button class="primary" type="submit" id="ab">Entrar</button></div>
+      </form></div>`;
+    let reg = false;
+    const sw = r => { reg = r; $("#regf").hidden = !r; $("#tl").classList.toggle("on", !r); $("#tr").classList.toggle("on", r); $("#ab").textContent = r ? "Crear cuenta" : "Entrar"; };
+    $("#tl").onclick = () => sw(false); $("#tr").onclick = () => sw(true);
+    $("#af").onsubmit = async ev => {
+      ev.preventDefault();
+      const f = Object.fromEntries(new FormData(ev.target));
+      try {
+        const r = await this.api(reg ? "/api/auth/register" : "/api/auth/login", { method: "POST", json: f });
+        this.token = r.token; store("tactica_token", r.token); this.init();
+      } catch (e) { this.toast(e.message); }
+    };
+  },
+
+  /* ---------------- lista de partidos ---------------- */
+  async renderMatches() {
+    const ms = await this.api("/api/matches");
+    const st = s => ({ done: '<span class="badge ok">Analizado</span>', error: '<span class="badge err">Error</span>',
+      processing: '<span class="badge warn">Analizando</span>', queued: '<span class="badge warn">En cola</span>',
+      uploaded: '<span class="badge">Pendiente de calibrar</span>' }[s] || s);
+    $("#view").innerHTML = `<h1>Partidos</h1><p class="sub">Sube un partido, calibra el campo y la IA hará el resto.</p>
+      <div class="grid g-side">
+        <div class="card list">${ms.length ? ms.map(m => `<div class="item" style="cursor:pointer" onclick="App.openMatch(${m.id})">
+            <div><b>${esc(m.title)}</b><div class="tiny muted">${esc(m.match_date || "")} · ${mmss(m.duration)} · ${esc(m.message || "")}</div>
+            ${m.status === "processing" ? `<div class="bar" style="margin-top:6px;width:240px"><i style="width:${m.progress * 100}%"></i></div>` : ""}</div>
+            <div>${st(m.status)}</div></div>`).join("") : '<p class="muted">Todavía no hay partidos. Sube uno o crea la demo.</p>'}</div>
+        <div class="card"><h2>Subir partido</h2>
+          <form id="up">
+            <label>Título</label><input name="title" required placeholder="Alcorcón B vs Rayo — J12">
+            <label>Fecha</label><input name="match_date" type="date">
+            <label>Tipo de cámara</label>
+            <select name="camera_mode"><option value="fixed">Fija que ve todo el campo (Veo, Pixellot, torre)</option>
+              <option value="moving">Sigue el juego desde la grada (gira / zoom)</option></select>
+            <div class="grid g2"><div><label>Largo del campo (m)</label><input name="pitch_length" type="number" value="105" step="0.5"></div>
+              <div><label>Ancho (m)</label><input name="pitch_width" type="number" value="68" step="0.5"></div></div>
+            <label>Vídeo (MP4, MOV, MKV…)</label><input name="file" type="file" accept="video/*" required>
+            <div class="bar" style="margin:12px 0" hidden id="upb"><i style="width:0"></i></div>
+            <div class="row"><button class="primary" type="submit">Subir</button><button type="button" onclick="App.demo()">Crear partido demo</button></div>
+          </form>
+          <div id="imp"></div></div></div>`;
+    this.api("/api/imports").then(im => {
+      if (!im.enabled) return;
+      $("#imp").innerHTML = `<h2 style="margin-top:22px">Importar desde la carpeta de vídeos</h2>
+        <p class="tiny muted">Para vídeos grandes: cópialos a <code>${esc(im.dir)}</code> (p. ej. en Google Drive) y aparecerán aquí. Usa título, cámara y medidas del formulario de arriba.</p>
+        ${im.files.length ? im.files.map(f => `<div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)"><span>${esc(f.name)} <span class="tiny muted">${f.size_mb} MB</span></span><button class="small" data-f="${esc(f.name)}">Importar</button></div>`).join("") : '<p class="muted tiny">La carpeta está vacía.</p>'}`;
+      $("#imp").querySelectorAll("[data-f]").forEach(b => b.onclick = async () => {
+        const f = Object.fromEntries(new FormData($("#up"))); delete f.file;
+        b.disabled = true; b.textContent = "Importando…";
+        try { const m = await this.api("/api/matches/import", { method: "POST", json: { ...f, title: f.title || b.dataset.f, filename: b.dataset.f, pitch_length: +f.pitch_length, pitch_width: +f.pitch_width } }); this.openMatch(m.id, "calibrar"); }
+        catch (e) { this.toast(e.message); b.disabled = false; b.textContent = "Importar"; }
+      });
+    });
+    $("#up").onsubmit = ev => { ev.preventDefault(); this.upload(new FormData(ev.target)); };
+    if (ms.some(m => ["processing", "queued"].includes(m.status))) this.poll = setInterval(() => this.renderMatches(), 5000);
+  },
+
+  upload(fd) {
+    const xhr = new XMLHttpRequest();
+    const bar = $("#upb"); bar.hidden = false;
+    xhr.upload.onprogress = e => { if (e.lengthComputable) bar.firstElementChild.style.width = (100 * e.loaded / e.total) + "%"; };
+    xhr.onload = () => {
+      if (xhr.status >= 300) { let m = "Error al subir"; try { m = JSON.parse(xhr.responseText).detail; } catch (e) {} return this.toast(m); }
+      const m = JSON.parse(xhr.responseText); this.openMatch(m.id, "calibrar");
+    };
+    xhr.onerror = () => this.toast("Error de red al subir");
+    xhr.open("POST", "/api/matches"); xhr.setRequestHeader("Authorization", "Bearer " + this.token); xhr.send(fd);
+  },
+  async demo() { const m = await this.api("/api/matches/demo", { method: "POST" }); this.openMatch(m.id); },
+
+  /* ---------------- partido ---------------- */
+  async openMatch(id, tab) {
+    clearInterval(this.poll);
+    location.hash = "m" + id;
+    this.match = await this.api(`/api/matches/${id}`);
+    this.result = null;
+    const m = this.match;
+    if (m.status === "done") {
+      this.result = await this.api(`/api/matches/${id}/result`);
+      this.tab = tab || (["resumen", "fases", "mapas", "debilidades", "eventos", "vista2d"].includes(this.tab) ? this.tab : "resumen");
+    } else this.tab = (m.status === "uploaded" || m.status === "error") ? "calibrar" : "estado";
+    this.renderMatch();
+  },
+
+  renderMatch() {
+    const m = this.match, r = this.result;
+    const tabs = r ? [["resumen", "Resumen"], ["fases", "Fases y clips"], ["mapas", "Mapas del campo"], ["debilidades", "Debilidades"],
+      ["eventos", "Eventos"], ["vista2d", "Vista 2D"]] : [];
+    if (m.has_video && m.status !== "processing" && m.status !== "queued") tabs.push(["calibrar", r ? "Recalibrar" : "Calibrar y analizar"]);
+    if (!r && (m.status === "processing" || m.status === "queued")) tabs.unshift(["estado", "Estado"]);
+    $("#view").innerHTML = `<div class="row" style="justify-content:space-between"><div><h1>${esc(m.title)}</h1>
+        <p class="sub">${esc(m.match_date || "")} ${m.duration ? "· " + mmss(m.duration) : ""} · ${esc(m.message || "")}</p></div>
+        <div class="row"><button onclick="App.go('matches')">← Partidos</button><button class="danger" onclick="App.del()">Borrar</button></div></div>
+      <div class="tabs">${tabs.map(([k, l]) => `<button class="${this.tab === k ? "on" : ""}" onclick="App.setTab('${k}')">${l}</button>`).join("")}</div>
+      <div id="tabv"></div>`;
+    this.renderTab();
+  },
+  setTab(t) { this.tab = t; this.renderMatch(); },
+  async del() { if (!confirm("¿Borrar el partido y todos sus datos?")) return; await this.api(`/api/matches/${this.match.id}`, { method: "DELETE" }); this.go("matches"); },
+
+  renderTab() {
+    const fn = { estado: "tabEstado", calibrar: "tabCalibrar", resumen: "tabResumen", fases: "tabFases", mapas: "tabMapas",
+      debilidades: "tabDebilidades", eventos: "tabEventos", vista2d: "tab2D" }[this.tab];
+    this[fn]($("#tabv"));
+  },
+
+  tabEstado(el) {
+    const m = this.match;
+    el.innerHTML = `<div class="card"><h2>${m.status === "queued" ? "En cola" : "Analizando el partido"}</h2>
+      <div class="bar" style="height:12px"><i style="width:${(m.progress || 0) * 100}%"></i></div>
+      <p class="muted">${esc(m.message)}</p><div id="stale"></div><p class="tiny muted">Puedes cerrar esta página, pero <b>deja abierta la pestaña de Colab</b>: el análisis corre allí. Se guarda cada 5 minutos de vídeo, así que si se corta se reanuda donde se quedó.</p></div>`;
+    const staleMsg = n => n.status === "processing" && n.stale_s > 300
+      ? `<div class="warn">⚠ No avanza desde hace ${Math.round(n.stale_s / 60)} min. Lo más probable es que Colab se haya desconectado. Abre el cuaderno y ejecuta otra vez las celdas 2, 3 y 4: el análisis se reanuda solo desde el último bloque guardado.</div>` : "";
+    $("#stale").innerHTML = staleMsg(m);
+    this.poll = setInterval(async () => {
+      const n = await this.api(`/api/matches/${m.id}`);
+      if (n.status !== "processing" && n.status !== "queued") { clearInterval(this.poll); this.openMatch(m.id); }
+      else { this.match = n; el.querySelector(".bar i").style.width = (n.progress * 100) + "%"; el.querySelector("p.muted").textContent = n.message; $("#stale").innerHTML = staleMsg(n); }
+    }, 3000);
+  },
+
+  /* ---------------- calibración ---------------- */
+  async tabCalibrar(el) {
+    const m = this.match, cfg = m.config;
+    const L = cfg.pitch.length, W = cfg.pitch.width;
+    this.landmarks = await this.api(`/api/landmarks?length=${L}&width=${W}`);
+    const c = this.calib;
+    if (m.calibration && !c.points.length) {
+      c.t = m.calibration.t;
+      c.points = m.calibration.landmarks.map((lm, i) => ({ landmark: lm, img: m.calibration.image_points[i] }));
+    }
+    el.innerHTML = `<div class="grid g-side">
+      <div class="card"><h2>1. Marca puntos del campo sobre la imagen</h2>
+        <p class="muted tiny">Elige un punto en el plano de la derecha y después haz clic en ese mismo punto en la imagen. Mínimo 4 (mejor 6–8) repartidos por el campo: esquinas, áreas, línea de medio campo.</p>
+        <div class="row"><label style="margin:0">Momento del vídeo</label><input type="range" id="ct" min="0" max="${Math.floor(m.duration || 60)}" value="${c.t}" class="grow" style="width:auto">
+          <span id="ctl">${mmss(c.t)}</span></div>
+        <div class="calib" style="margin-top:10px"><img id="cimg" alt="fotograma"><canvas id="ccv"></canvas></div>
+      </div>
+      <div><div class="card" id="cauto"></div><div class="card"><h3>Calibración manual <span class="tiny muted" id="cman"></span></h3><div id="cpitch"></div>
+          <div id="cplist" class="tiny" style="margin-top:10px"></div>
+          <div class="row" style="margin-top:10px"><button class="primary" id="csave">Comprobar calibración</button><button id="cclr">Borrar puntos</button></div>
+          <p id="cres" class="tiny"></p></div>
+        <div class="card"><h2>2. Lanza el análisis</h2>
+          <label>Tipo de cámara</label><select id="ccam"><option value="fixed">Fija (ve todo el campo)</option><option value="moving">Sigue el juego (gira / zoom)</option></select>
+          <div class="grid g2"><div><label>Largo (m)</label><input id="cL" type="number" value="${L}"></div><div><label>Ancho (m)</label><input id="cW" type="number" value="${W}"></div></div>
+          <div class="grid g2"><div><label>Desde (min, opcional)</label><input id="cs" type="number" min="0" step="0.5"></div><div><label>Hasta (min)</label><input id="ce" type="number" min="0" step="0.5"></div></div>
+          <p class="tiny muted">Sin calibrar también funciona, pero zonas y distancias serán aproximadas.</p>
+          <button class="primary" id="cgo">Analizar partido</button></div></div></div>`;
+    $("#ccam").value = cfg.vision.camera_mode;
+    const img = $("#cimg");
+    const pm = await this.api("/api/pitchmodel");
+    c.auto = pm.available;
+    $("#cman").textContent = pm.available ? "(opcional: solo si la automática falla)" : "";
+    $("#cauto").innerHTML = pm.available
+      ? `<h3>Detección automática del campo</h3><p class="tiny" id="cautos">Comprobando…</p>
+         <p class="tiny muted">La app reconoce las líneas en cada fotograma y sigue a la cámara aunque gire, haga zoom o cambie de campo. Mueve la barra a varios minutos: las líneas verdes deben encajar con las del campo.</p>`
+      : `<h3>Detección automática del campo: no activada</h3><p class="tiny muted">Para que la app reconozca las líneas sola mientras la cámara se mueve, ejecuta una vez la celda «Modelo del campo» del cuaderno de Colab y reinicia la app. Mientras tanto, usa la calibración manual.</p>`;
+    const load = () => { c.overlay = null; img.src = `/api/matches/${m.id}/frame?t=${c.t}&token=${this.token}`; };
+    img.onload = async () => {
+      this.drawCalib();
+      if (!c.auto) return;
+      $("#cautos").textContent = "Buscando el campo…";
+      try {
+        const r = await this.api(`/api/matches/${m.id}/autocalib?t=${c.t}`);
+        if (r.ok) { c.overlay = r.overlay; $("#cautos").innerHTML = `✅ Campo reconocido: <b>${r.points}</b> puntos · error ${r.error_m} m`; }
+        else $("#cautos").innerHTML = `⚠ ${esc(r.message)}. En estos fotogramas la app usa el movimiento de la cámara.`;
+        this.drawCalib();
+      } catch (e) { $("#cautos").textContent = e.message; }
+    };
+    $("#ct").oninput = e => { c.t = +e.target.value; $("#ctl").textContent = mmss(c.t); };
+    $("#ct").onchange = load;
+    img.onclick = e => {
+      if (!c.sel) return this.toast("Primero elige el punto en el plano");
+      const r = img.getBoundingClientRect();
+      const x = (e.clientX - r.left) * img.naturalWidth / r.width, y = (e.clientY - r.top) * img.naturalHeight / r.height;
+      c.points = c.points.filter(p => p.landmark !== c.sel);
+      c.points.push({ landmark: c.sel, img: [Math.round(x), Math.round(y)] });
+      c.sel = null; c.overlay = null; this.drawCalibSide(); this.drawCalib();
+    };
+    $("#cclr").onclick = () => { c.points = []; c.overlay = null; this.drawCalibSide(); this.drawCalib(); };
+    $("#csave").onclick = async () => {
+      try {
+        const r = await this.api(`/api/matches/${m.id}/calibration`, { method: "POST", json: { t: c.t, points: c.points } });
+        c.overlay = r.overlay; this.drawCalib();
+        $("#cres").innerHTML = `Error medio: <b>${r.error_m} m</b> · calidad <span class="badge ${r.quality === "buena" ? "ok" : r.quality === "mala" ? "err" : "warn"}">${r.quality}</span>. Las líneas verdes deben coincidir con las del campo.` +
+          (r.warning ? `<div class="warn" style="margin-top:8px">⚠ ${esc(r.warning)}</div>` : "");
+      } catch (e) { this.toast(e.message); }
+    };
+    $("#cgo").onclick = async () => {
+      const mins = v => v === "" ? null : +v * 60;
+      try {
+        await this.api(`/api/matches/${m.id}/start`, { method: "POST", json: { camera_mode: $("#ccam").value,
+          pitch_length: +$("#cL").value, pitch_width: +$("#cW").value, start: mins($("#cs").value), end: mins($("#ce").value) } });
+        this.toast("Análisis en cola"); this.openMatch(m.id);
+      } catch (e) { this.toast(e.message); }
+    };
+    load(); this.drawCalibSide();
+  },
+  drawCalibSide() {
+    const L = this.match.config.pitch.length, W = this.match.config.pitch.width, c = this.calib;
+    const done = new Set(c.points.map(p => p.landmark));
+    const dots = Object.entries(this.landmarks).map(([k, [x, y]]) =>
+      `<circle cx="${x}" cy="${y}" r="${c.sel === k ? 2.2 : 1.5}" fill="${c.sel === k ? "#c6f24e" : done.has(k) ? "#4fd18b" : "#fff"}" stroke="#000" stroke-width=".3" style="cursor:pointer" data-k="${k}"><title>${k}</title></circle>`).join("");
+    $("#cpitch").innerHTML = pitchSVG(L, W, dots);
+    $("#cpitch").querySelectorAll("circle[data-k]").forEach(n => n.onclick = () => { c.sel = n.dataset.k; this.drawCalibSide(); });
+    $("#cplist").innerHTML = (c.sel ? `<p>Ahora haz clic en <b>${c.sel.replaceAll("_", " ")}</b> en la imagen.</p>` : "") +
+      `${c.points.length} puntos: ` + c.points.map(p => `<span class="badge">${p.landmark.replaceAll("_", " ")}</span>`).join(" ");
+  },
+  drawCalib() {
+    const img = $("#cimg"), cv = $("#ccv"); if (!img || !img.naturalWidth) return;
+    cv.width = img.clientWidth; cv.height = img.clientHeight;
+    const k = img.clientWidth / img.naturalWidth, g = cv.getContext("2d");
+    g.clearRect(0, 0, cv.width, cv.height);
+    const o = this.calib.overlay;
+    if (o) {
+      g.strokeStyle = "rgba(80,255,140,.85)"; g.lineWidth = 2;
+      const seg = (a, b) => { if (!o[a] || !o[b]) return; g.beginPath(); g.moveTo(o[a][0] * k, o[a][1] * k); g.lineTo(o[b][0] * k, o[b][1] * k); g.stroke(); };
+      [["corner_top_left", "corner_top_right"], ["corner_bottom_left", "corner_bottom_right"], ["corner_top_left", "corner_bottom_left"],
+        ["corner_top_right", "corner_bottom_right"], ["halfway_top", "halfway_bottom"]].forEach(([a, b]) => seg(a, b));
+      for (const s of ["left", "right"]) {
+        seg(`${s}_box_top_line`, `${s}_box_top_corner`); seg(`${s}_box_top_corner`, `${s}_box_bottom_corner`); seg(`${s}_box_bottom_corner`, `${s}_box_bottom_line`);
+        seg(`${s}_six_top_line`, `${s}_six_top_corner`); seg(`${s}_six_top_corner`, `${s}_six_bottom_corner`); seg(`${s}_six_bottom_corner`, `${s}_six_bottom_line`);
+      }
+    }
+    g.font = "12px sans-serif";
+    for (const p of this.calib.points) {
+      g.fillStyle = "#c6f24e"; g.beginPath(); g.arc(p.img[0] * k, p.img[1] * k, 5, 0, 7); g.fill();
+      g.fillStyle = "#fff"; g.fillText(p.landmark.replaceAll("_", " "), p.img[0] * k + 7, p.img[1] * k - 6);
+    }
+  },
+
+  /* ---------------- utilidades de resultado ---------------- */
+  teamName(k) { return this.result.teams[k].name; },
+  teamColor(k) { return rgb(this.result.teams[k].color); },
+  clipOf(id) {
+    const r = this.result;
+    const s = r.segments.find(x => x.id === id); if (s) return { start: s.clip[0], end: s.clip[1], label: `${PHASE[s.phase]} · ${this.teamName(s.team)} · ${mmss(s.start)}` };
+    const e = r.events.find(x => x.id === id); if (e) return { start: e.clip[0], end: e.clip[1], label: `${EV[e.type] || e.type} · ${this.teamName(e.team)} · ${mmss(e.t)}` };
+    return null;
+  },
+  videoHTML() {
+    if (!this.result.has_video) return `<div class="card muted">Este partido no tiene vídeo (demo). Usa la Vista 2D para ver las jugadas.</div>`;
+    return `<video id="vid" class="video" controls preload="metadata" src="${this.match.video_url}?token=${this.token}"></video>`;
+  },
+  play(start, end) {
+    const v = $("#vid");
+    if (!v) { this.tab = "vista2d"; this._t2d = start; return this.renderMatch(); }
+    v.currentTime = start; v.play();
+    v.ontimeupdate = () => { if (end && v.currentTime >= end) { v.pause(); v.ontimeupdate = null; } };
+    v.scrollIntoView({ behavior: "smooth", block: "center" });
+  },
+  download(start, end, name) { window.open(`/api/matches/${this.match.id}/clip?start=${start}&end=${end}&name=${encodeURIComponent(name)}&token=${this.token}`); },
+  async reel(clips, title) {
+    if (!clips.length) return this.toast("No hay clips");
+    this.toast(`Generando compilación de ${clips.length} clips…`);
+    try {
+      const r = await this.api(`/api/matches/${this.match.id}/reel`, { method: "POST", raw: true, json: { title, clips: clips.slice(0, 60).map(c => [c.start, c.end, c.label]) } });
+      const b = await r.blob(); const a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = title + ".mp4"; a.click();
+    } catch (e) { this.toast(e.message); }
+  },
+
+  /* ---------------- resumen ---------------- */
+  tabResumen(el) {
+    const r = this.result, s0 = r.stats[0], s1 = r.stats[1];
+    const rows = [
+      ["Posesión %", s0.possession_pct, s1.possession_pct], ["Pases", s0.passes, s1.passes], ["Precisión de pase %", s0.pass_accuracy, s1.pass_accuracy],
+      ["Pases progresivos", s0.progressive_passes, s1.progressive_passes], ["Pases al último tercio", s0.passes_into_final_third, s1.passes_into_final_third],
+      ["Conducciones progresivas", s0.progressive_carries, s1.progressive_carries], ["Tiros", s0.shots, s1.shots], ["Tiros a puerta", s0.shots_on_target, s1.shots_on_target],
+      ["xG (aprox.)", s0.xg, s1.xg], ["Posibles goles", s0.possible_goals + s0.goals_manual, s1.possible_goals + s1.goals_manual],
+      ["Regates (exitosos)", `${s0.dribbles} (${s0.dribbles_won})`, `${s1.dribbles} (${s1.dribbles_won})`],
+      ["Pérdidas", s0.losses, s1.losses], ["…en su primer tercio", s0.losses_by_third[0], s1.losses_by_third[0]],
+      ["Recuperaciones", s0.recoveries, s1.recoveries], ["…en último tercio", s0.recoveries_by_third[2], s1.recoveries_by_third[2]],
+      ["Faltas (inferidas)", s0.fouls, s1.fouls], ["Córners", s0.corners, s1.corners], ["PPDA (menos = más presión)", s0.ppda ?? "–", s1.ppda ?? "–"],
+    ];
+    const num = v => typeof v === "number" ? v : parseFloat(v) || 0;
+    el.innerHTML = `${r.warnings.map(w => `<div class="warn">⚠ ${esc(w)}</div>`).join("")}
+      <div class="grid g-side"><div class="card">
+        <div class="teamhead"><div class="row"><span class="sw" style="background:${this.teamColor(0)}"></span><input id="n0" value="${esc(this.teamName(0))}" style="width:180px"></div>
+          <div class="row"><input id="n1" value="${esc(this.teamName(1))}" style="width:180px;text-align:right"><span class="sw" style="background:${this.teamColor(1)}"></span></div></div>
+        <div class="row tiny muted" style="justify-content:space-between;margin-bottom:6px"><label class="row" style="margin:0"><input type="radio" name="mine" value="0" style="width:auto" ${r.my_team === 0 ? "checked" : ""}> Mi equipo</label>
+          <button class="small" id="savet">Guardar nombres</button>
+          <label class="row" style="margin:0">Mi equipo <input type="radio" name="mine" value="1" style="width:auto" ${r.my_team === 1 ? "checked" : ""}></label></div>
+        ${rows.map(([l, a, b]) => { const A = num(a), B = num(b), t = A + B || 1; return `<div class="stat"><div class="l">${a ?? "–"}</div><div class="mid">${l}<div class="split"><i style="flex:${A / t};background:${this.teamColor(0)}"></i><i style="flex:${B / t};background:${this.teamColor(1)}"></i></div></div><div class="r">${b ?? "–"}</div></div>`; }).join("")}
+      </div><div>
+        <div class="card"><h3>Posesión por minuto</h3>${possessionChart(r.possession_per_minute, this.teamColor(0), this.teamColor(1))}</div>
+        <div class="card"><h3>Tiempo en cada fase</h3>${[0, 1].map(k => phaseBars(r.phases[k], this.teamName(k), this.teamColor(k))).join("")}</div>
+        <div class="card"><h3>Fiabilidad del análisis</h3>
+          <div class="tiny">Balón localizado: <b>${Math.round(100 * (r.quality.ball_known_rate || 0))} %</b> · Posesión asignada: <b>${Math.round(100 * (r.quality.possession_known_rate || 0))} %</b><br>
+          Jugadores por fotograma: <b>${r.quality.avg_players_tracked}</b> · Calibración: <b>${esc(r.quality.calibration_quality)}</b></div>
+          <p class="tiny muted">Pases, pérdidas y regates se detectan automáticamente; las faltas se infieren de los tiros libres y los goles de los saques de centro. Corrige lo que haga falta en «Eventos»: todo se recalcula.</p></div>
+      </div></div>`;
+    $("#savet").onclick = async () => {
+      const mine = el.querySelector("input[name=mine]:checked");
+      await this.api(`/api/matches/${this.match.id}/teams`, { method: "PUT", json: { names: [$("#n0").value, $("#n1").value], my_team: mine ? +mine.value : null } });
+      this.toast("Guardado"); this.openMatch(this.match.id, "resumen");
+    };
+  },
+
+  /* ---------------- fases y clips ---------------- */
+  tabFases(el) {
+    const r = this.result;
+    const f = this._ff || (this._ff = { team: r.my_team ?? 0, phase: "", outcome: "" });
+    el.innerHTML = `<div class="grid g-side"><div>${this.videoHTML()}<div class="card" id="fsum" style="margin-top:16px"></div></div>
+      <div class="card"><div class="grid g3">
+        <select id="ft">${[0, 1].map(k => `<option value="${k}">${esc(this.teamName(k))}</option>`).join("")}</select>
+        <select id="fp"><option value="">Todas las fases</option><optgroup label="Ofensivas">${OFF.map(p => `<option value="${p}">${PHASE[p]}</option>`).join("")}</optgroup>
+          <optgroup label="Defensivas">${DEF.map(p => `<option value="${p}">${PHASE[p]}</option>`).join("")}</optgroup></select>
+        <select id="fo"><option value="">Cualquier final</option>${Object.entries(OUTCOME).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></div>
+        <div class="row" style="margin:10px 0;justify-content:space-between"><span id="fcount" class="tiny muted"></span><button class="small" id="freel">⬇ Compilación</button></div>
+        <div class="segs" id="flist"></div></div></div>`;
+    $("#ft").value = f.team; $("#fp").value = f.phase; $("#fo").value = f.outcome;
+    const draw = () => {
+      f.team = +$("#ft").value; f.phase = $("#fp").value; f.outcome = $("#fo").value;
+      const segs = r.segments.filter(s => s.team === f.team && (!f.phase || s.phase === f.phase) && (!f.outcome || s.outcome === f.outcome));
+      $("#fcount").textContent = `${segs.length} jugadas`;
+      $("#flist").innerHTML = segs.map(s => `<div class="seg" data-id="${s.id}"><span class="c" style="background:${OFF.includes(s.phase) ? "var(--accent)" : "#7aa7ff"}"></span>
+        <div><div>${PHASE[s.phase]} <span class="badge ${GOOD.has(s.outcome) ? "ok" : BAD.has(s.outcome) ? "err" : ""}">${OUTCOME[s.outcome] || s.outcome}</span></div>
+        <div class="t">${mmss(s.start)} · ${(s.end - s.start).toFixed(0)} s</div></div>
+        <div class="row"><button class="small" data-dl="${s.id}">⬇</button></div></div>`).join("") || '<p class="muted">Sin jugadas con estos filtros.</p>';
+      $("#flist").querySelectorAll(".seg").forEach(n => n.onclick = e => {
+        const c = this.clipOf(n.dataset.id);
+        if (e.target.dataset.dl) return this.download(c.start, c.end, c.label);
+        $("#flist").querySelectorAll(".seg").forEach(x => x.classList.remove("on")); n.classList.add("on");
+        this.play(c.start, c.end);
+      });
+      $("#freel").onclick = () => this.reel(segs.map(s => this.clipOf(s.id)), `${this.teamName(f.team)} ${f.phase ? PHASE[f.phase] : "jugadas"}`);
+      const ps = r.phases[f.team] || {};
+      $("#fsum").innerHTML = `<h3>${esc(this.teamName(f.team))}: cómo acaban sus fases</h3><table><tr><th>Fase</th><th>Tiempo</th><th>Jugadas</th><th>Finales</th><th>Altura bloque</th><th>Anchura</th></tr>
+        ${[...OFF, ...DEF].filter(p => ps[p]).map(p => { const d = ps[p]; return `<tr><td>${PHASE[p]}</td><td>${mmss(d.seconds)}</td><td>${d.segments}</td>
+          <td class="tiny">${Object.entries(d.outcomes).map(([k, v]) => `${OUTCOME[k] || k}: ${v}`).join(" · ")}</td><td>${d.block_height ?? "–"} m</td><td>${d.width ?? "–"} m</td></tr>`; }).join("")}</table>`;
+    };
+    ["#ft", "#fp", "#fo"].forEach(s => $(s).onchange = draw);
+    draw();
+  },
+
+  /* ---------------- mapas ---------------- */
+  tabMapas(el) {
+    const r = this.result, L = r.meta.pitch.length, W = r.meta.pitch.width;
+    const f = this._fm || (this._fm = { team: r.my_team ?? 0, type: "loss", mode: "puntos" });
+    el.innerHTML = `<div class="card"><div class="row">
+        <select id="mt" style="width:auto">${[0, 1].map(k => `<option value="${k}">${esc(this.teamName(k))}</option>`).join("")}</select>
+        <div class="chips" id="mty">${[["loss", "Pérdidas"], ["recovery", "Recuperaciones"], ["shot", "Tiros"], ["pass", "Pases"], ["heat", "Mapa de calor"], ["ballheat", "Dónde tiene el balón"]]
+          .map(([k, l]) => `<button class="small ${f.type === k ? "on" : ""}" data-k="${k}">${l}</button>`).join("")}</div>
+        <div class="chips" id="mmo">${["puntos", "zonas"].map(k => `<button class="small ${f.mode === k ? "on" : ""}" data-k="${k}">${k === "puntos" ? "Puntos" : "Zonas"}</button>`).join("")}</div></div>
+        <p class="tiny muted">El equipo seleccionado ataca siempre hacia la derecha →. Haz clic en un punto para ver la jugada.</p>
+        <div class="grid g-side"><div id="mpitch"></div><div>${this.videoHTML()}<div id="mtop" style="margin-top:12px"></div></div></div></div>`;
+    $("#mt").value = f.team;
+    const draw = () => {
+      const k = f.team, out = [];
+      if (f.type === "heat" || f.type === "ballheat") {
+        const h = r.heatmaps[k][f.type === "heat" ? "players" : "ball"], R = h.length, C = h[0].length;
+        h.forEach((row, i) => row.forEach((v, j) => { if (v > 0.02) out.push(`<rect x="${j * L / C}" y="${i * W / R}" width="${L / C + .05}" height="${W / R + .05}" fill="rgb(255,${Math.round(220 - 200 * v)},40)" opacity="${0.15 + 0.7 * v}"/>`); }));
+        $("#mtop").innerHTML = "";
+      } else if (f.mode === "zonas") {
+        const g = r.zones[k][f.type], rows = g.length, cols = g[0].length, mx = Math.max(1, ...g.flat());
+        const ys = laneEdges(W, rows);
+        g.forEach((row, i) => row.forEach((v, j) => {
+          const x = j * L / cols, y = ys[i], w = L / cols, hh = ys[i + 1] - ys[i];
+          out.push(`<rect x="${x}" y="${y}" width="${w}" height="${hh}" fill="${f.type === "recovery" ? "#4fd18b" : "#ff5d5d"}" opacity="${0.08 + 0.6 * v / mx}" stroke="#ffffff22" stroke-width=".2"/>
+            ${v ? `<text x="${x + w / 2}" y="${y + hh / 2 + 1.3}" font-size="3.6" text-anchor="middle" fill="#fff" font-weight="700">${v}</text>` : ""}`);
+        }));
+        const flat = g.flatMap((row, i) => row.map((v, j) => [v, r.zones.names[i][j]])).sort((a, b) => b[0] - a[0]).slice(0, 5);
+        $("#mtop").innerHTML = `<h3>Zonas con más ${{ loss: "pérdidas", recovery: "recuperaciones", shot: "tiros", pass: "pases" }[f.type]}</h3>` + flat.filter(x => x[0]).map(([v, n]) => `<div class="stat" style="grid-template-columns:1fr 40px"><span>${n}</span><b>${v}</b></div>`).join("");
+      } else {
+        const ev = r.events.filter(e => e.team === k && e.type === f.type);
+        const col = { loss: "#ff5d5d", recovery: "#4fd18b", shot: "#ffd23f", pass: "#c6f24e" }[f.type];
+        for (const e of ev) {
+          if (e.end_nx !== undefined && f.type === "pass") out.push(`<line x1="${e.nx}" y1="${e.ny}" x2="${e.end_nx}" y2="${e.end_ny}" stroke="${e.outcome === "fallado" ? "#ff5d5d" : col}" stroke-width=".35" opacity=".7" marker-end="url(#ar)"/>`);
+          const r_ = f.type === "shot" ? 0.7 + 3 * (e.xg || 0.05) : 1.1;
+          out.push(`<circle cx="${e.nx}" cy="${e.ny}" r="${r_}" fill="${f.type === "shot" && !e.on_target ? "none" : col}" stroke="${col}" stroke-width=".4" style="cursor:pointer" data-id="${e.id}"><title>${EV[e.type]} ${mmss(e.t)}${e.subtype ? " · " + e.subtype : ""}</title></circle>`);
+        }
+        $("#mtop").innerHTML = `<p class="tiny muted">${ev.length} eventos</p>`;
+      }
+      $("#mpitch").innerHTML = pitchSVG(L, W, out.join(""), true);
+      $("#mpitch").querySelectorAll("[data-id]").forEach(n => n.onclick = () => { const c = this.clipOf(n.dataset.id); this.play(c.start, c.end); });
+    };
+    $("#mt").onchange = e => { f.team = +e.target.value; draw(); };
+    el.querySelectorAll("#mty button").forEach(b => b.onclick = () => { f.type = b.dataset.k; el.querySelectorAll("#mty button").forEach(x => x.classList.toggle("on", x === b)); draw(); });
+    el.querySelectorAll("#mmo button").forEach(b => b.onclick = () => { f.mode = b.dataset.k; el.querySelectorAll("#mmo button").forEach(x => x.classList.toggle("on", x === b)); draw(); });
+    draw();
+  },
+
+  /* ---------------- debilidades ---------------- */
+  tabDebilidades(el) {
+    const r = this.result;
+    const order = r.my_team === 1 ? [1, 0] : [0, 1];
+    el.innerHTML = `<div class="grid g-side"><div>${order.map(k => {
+        const ins = r.insights.filter(i => i.team === k);
+        return `<h2><span class="sw" style="background:${this.teamColor(k)}"></span>${esc(this.teamName(k))}${r.my_team === k ? " (mi equipo)" : r.my_team != null ? " (rival)" : ""}</h2>` +
+          (ins.length ? ins.map((i, n) => `<div class="card ins ${i.kind} ${i.severity}"><div class="row" style="justify-content:space-between">
+            <b>${esc(i.title)}</b><span class="badge ${i.kind === "fortaleza" ? "ok" : i.severity === "alta" ? "err" : "warn"}">${i.kind} · ${i.severity}</span></div>
+            <p>${esc(i.detail)}</p>${i.clips.length ? `<div class="row"><button class="small" data-play="${k}-${n}">▶ Ver jugadas (${i.clips.length})</button><button class="small" data-reel="${k}-${n}">⬇ Compilación</button></div>` : ""}</div>`).join("")
+            : '<p class="muted">Sin patrones claros con los datos de este partido.</p>');
+      }).join("")}</div><div style="position:sticky;top:70px;align-self:start">${this.videoHTML()}<p class="tiny muted">Las conclusiones salen de reglas con umbrales: revisa siempre las jugadas antes de llevarlas al vestuario.</p></div></div>`;
+    const get = key => { const [k, n] = key.split("-").map(Number); return r.insights.filter(i => i.team === k)[n]; };
+    el.querySelectorAll("[data-play]").forEach(b => b.onclick = async () => {
+      const clips = get(b.dataset.play).clips.map(id => this.clipOf(id)).filter(Boolean);
+      for (const c of clips) { this.play(c.start, c.end); await new Promise(res => setTimeout(res, (c.end - c.start) * 1000 + 400)); if (this.tab !== "debilidades") break; }
+    });
+    el.querySelectorAll("[data-reel]").forEach(b => b.onclick = () => { const i = get(b.dataset.reel); this.reel(i.clips.map(id => this.clipOf(id)).filter(Boolean), i.title); });
+  },
+
+  /* ---------------- eventos (corrección manual) ---------------- */
+  tabEventos(el) {
+    const r = this.result;
+    const f = this._fe || (this._fe = { team: "", type: "" });
+    el.innerHTML = `<div class="grid g-side"><div class="card"><div class="row" style="margin-bottom:10px">
+        <select id="et" style="width:auto"><option value="">Ambos equipos</option>${[0, 1].map(k => `<option value="${k}">${esc(this.teamName(k))}</option>`).join("")}</select>
+        <select id="ety" style="width:auto"><option value="">Todos los tipos</option>${Object.entries(EV).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <span class="grow"></span><button class="small" id="ereset">Restaurar automáticos</button></div>
+        <div style="max-height:620px;overflow:auto"><table id="etab"></table></div></div>
+      <div><div style="position:sticky;top:70px">${this.videoHTML()}
+        <div class="card" style="margin-top:12px"><h3>Añadir evento</h3>
+          <div class="grid g3"><select id="nty">${Object.entries(EV).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+            <select id="nte">${[0, 1].map(k => `<option value="${k}">${esc(this.teamName(k))}</option>`).join("")}</select>
+            <input id="ntt" placeholder="mm:ss" title="Vacío = momento actual del vídeo"></div>
+          <input id="nno" placeholder="Nota (opcional)" style="margin-top:8px">
+          <button class="primary" id="nadd" style="margin-top:10px">Añadir</button>
+          <p class="tiny muted">Úsalo para goles, tarjetas, faltas que no se infieren o para corregir errores. Las estadísticas y debilidades se recalculan al momento.</p></div></div></div></div>`;
+    $("#et").value = f.team; $("#ety").value = f.type;
+    const draw = () => {
+      f.team = $("#et").value; f.type = $("#ety").value;
+      const ev = r.events.filter(e => (f.team === "" || e.team === +f.team) && (!f.type || e.type === f.type));
+      $("#etab").innerHTML = `<tr><th>Min</th><th>Tipo</th><th>Equipo</th><th>Detalle</th><th></th></tr>` + ev.slice(0, 800).map(e => `<tr data-id="${e.id}">
+        <td><a href="#" data-seek="${e.t}">${mmss(e.t)}</a></td>
+        <td><select data-f="type">${Object.entries(EV).map(([k, v]) => `<option value="${k}" ${k === e.type ? "selected" : ""}>${v}</option>`).join("")}</select></td>
+        <td><select data-f="team">${[0, 1].map(k => `<option value="${k}" ${k === e.team ? "selected" : ""}>${esc(this.teamName(k))}</option>`).join("")}</select></td>
+        <td class="tiny">${esc([SP[e.subtype] || e.subtype, e.outcome, e.on_target ? "a puerta" : "", e.xg ? "xG " + e.xg : "", e.possible_goal ? "¿gol?" : "", e.auto === false ? "manual" : "", e.note].filter(Boolean).join(" · "))}</td>
+        <td><button class="small danger" data-del="1">✕</button></td></tr>`).join("") + (ev.length > 800 ? `<tr><td colspan="5" class="muted">Mostrando 800 de ${ev.length}: filtra para ver más.</td></tr>` : "");
+      $("#etab").querySelectorAll("[data-seek]").forEach(a => a.onclick = e => { e.preventDefault(); this.play(Math.max(0, +a.dataset.seek - 4)); });
+      $("#etab").querySelectorAll("tr[data-id]").forEach(tr => {
+        const id = tr.dataset.id, ev0 = r.events.find(x => x.id === id);
+        tr.querySelectorAll("select").forEach(s => s.onchange = async () => {
+          const body = { type: ev0.type, team: ev0.team, t: ev0.t, [s.dataset.f]: s.dataset.f === "team" ? +s.value : s.value };
+          await this.api(`/api/matches/${this.match.id}/events/${id}`, { method: "PUT", json: body }); this.refresh();
+        });
+        tr.querySelector("[data-del]").onclick = async () => { await this.api(`/api/matches/${this.match.id}/events/${id}`, { method: "DELETE" }); this.refresh(); };
+      });
+    };
+    $("#et").onchange = draw; $("#ety").onchange = draw;
+    $("#ereset").onclick = async () => { if (!confirm("¿Descartar todas las correcciones manuales?")) return; await this.api(`/api/matches/${this.match.id}/events/reset`, { method: "POST" }); this.refresh(); };
+    $("#nadd").onclick = async () => {
+      let t = $("#ntt").value.trim();
+      t = t ? t.split(":").reduce((a, b) => a * 60 + +b, 0) : ($("#vid") ? $("#vid").currentTime : 0);
+      await this.api(`/api/matches/${this.match.id}/events`, { method: "POST", json: { type: $("#nty").value, team: +$("#nte").value, t, note: $("#nno").value || null } });
+      this.toast("Evento añadido"); this.refresh();
+    };
+    draw();
+  },
+  async refresh() { const t = $("#vid") ? $("#vid").currentTime : null; this.result = await this.api(`/api/matches/${this.match.id}/result`); this.renderMatch(); if (t && $("#vid")) $("#vid").currentTime = t; },
+
+  /* ---------------- vista 2D ---------------- */
+  tab2D(el) {
+    const r = this.result, L = r.meta.pitch.length, W = r.meta.pitch.width;
+    el.innerHTML = `<div class="grid ${r.has_video ? "g2" : ""}"><div>${r.has_video ? this.videoHTML() : ""}</div>
+      <div class="card" style="${r.has_video ? "" : "max-width:900px"}"><div class="row"><button id="p2" class="small">▶</button><input type="range" id="s2" min="0" max="${Math.ceil(r.meta.duration || 0)}" step="0.1" class="grow" style="width:auto"><span id="l2" class="tiny"></span></div>
+      <div id="d2" style="margin-top:10px"></div>
+      <div class="legend"><span><span class="sw" style="background:${this.teamColor(0)}"></span>${esc(this.teamName(0))}</span><span><span class="sw" style="background:${this.teamColor(1)}"></span>${esc(this.teamName(1))}</span><span><span class="sw" style="background:#fff;border-radius:50%"></span>Balón</span></div>
+      <p class="tiny muted">Vista de cámara (sin normalizar). Sirve para comprobar que el tracking y la calibración son correctos.</p></div></div>`;
+    let frames = [], win = [-1, -1], playing = false, t = this._t2d || 0;
+    const v = $("#vid");
+    const load = async tt => { if (tt >= win[0] && tt <= win[1] - 2) return; win = [Math.max(0, tt - 5), tt + 55]; frames = await this.api(`/api/matches/${this.match.id}/tracking?t0=${win[0]}&t1=${win[1]}`); };
+    const draw = async tt => {
+      await load(tt);
+      let best = null, bd = 1e9; for (const f of frames) { const d = Math.abs(f.t - tt); if (d < bd) { bd = d; best = f; } }
+      const items = [];
+      const seg = r.segments.filter(s => s.start <= tt && s.end >= tt).map(s => `${esc(this.teamName(s.team))}: ${PHASE[s.phase]}`).join(" · ");
+      if (best && bd < 1) {
+        for (const [id, team, x, y] of best.p) items.push(`<circle cx="${x}" cy="${y}" r="1.3" fill="${team >= 0 ? this.teamColor(team) : "#999"}" stroke="#000" stroke-width=".25"><title>${id}</title></circle>`);
+        if (best.b) items.push(`<circle cx="${best.b[0]}" cy="${best.b[1]}" r=".8" fill="#fff" stroke="#000" stroke-width=".2"/>`);
+      }
+      $("#d2").innerHTML = pitchSVG(L, W, items.join(""));
+      $("#l2").textContent = `${mmss(tt)} ${seg ? "· " + seg : ""}`;
+      $("#s2").value = tt;
+    };
+    if (v) { v.addEventListener("timeupdate", () => draw(v.currentTime)); if (this._t2d) v.currentTime = this._t2d; }
+    $("#s2").oninput = e => { t = +e.target.value; if (v) v.currentTime = t; draw(t); };
+    $("#p2").onclick = () => {
+      if (v) { v.paused ? v.play() : v.pause(); return; }
+      playing = !playing; $("#p2").textContent = playing ? "❚❚" : "▶";
+      const step = async () => { if (!playing || this.tab !== "vista2d") return; t += 0.2; await draw(t); setTimeout(step, 200); };
+      step();
+    };
+    this._t2d = 0; draw(t);
+  },
+};
+
+/* ---------------- dibujo ---------------- */
+function laneEdges(W, rows) {
+  if (rows === 5) { const c = W / 2; return [0, c - 20.16, c - 9.16, c + 9.16, c + 20.16, W]; }
+  return Array.from({ length: rows + 1 }, (_, i) => i * W / rows);
+}
+function pitchSVG(L, W, inner = "", arrow = false) {
+  const c = W / 2, s = "stroke:#dfeee3;stroke-width:.3;fill:none;opacity:.8";
+  const box = x0 => { const sg = x0 === 0 ? 1 : -1;
+    return `<rect x="${Math.min(x0, x0 + sg * 16.5)}" y="${c - 20.16}" width="16.5" height="40.32" style="${s}"/>
+      <rect x="${Math.min(x0, x0 + sg * 5.5)}" y="${c - 9.16}" width="5.5" height="18.32" style="${s}"/>
+      <circle cx="${x0 + sg * 11}" cy="${c}" r=".3" fill="#dfeee3"/>
+      <rect x="${x0 === 0 ? -1.5 : L}" y="${c - 3.66}" width="1.5" height="7.32" style="${s}"/>`; };
+  const stripes = Array.from({ length: 10 }, (_, i) => i % 2 ? `<rect x="${i * L / 10}" y="0" width="${L / 10}" height="${W}" fill="#ffffff" opacity=".025"/>` : "").join("");
+  return `<svg class="pitch" viewBox="-3 -3 ${L + 6} ${W + 6}" xmlns="http://www.w3.org/2000/svg">
+    <defs><marker id="ar" viewBox="0 0 6 6" refX="5" refY="3" markerWidth="4" markerHeight="4" orient="auto"><path d="M0,0 L6,3 L0,6z" fill="#c6f24e"/></marker></defs>
+    ${stripes}<rect x="0" y="0" width="${L}" height="${W}" style="${s}"/><line x1="${L / 2}" y1="0" x2="${L / 2}" y2="${W}" style="${s}"/>
+    <circle cx="${L / 2}" cy="${c}" r="9.15" style="${s}"/><circle cx="${L / 2}" cy="${c}" r=".3" fill="#dfeee3"/>${box(0)}${box(L)}
+    ${arrow ? `<text x="${L - 2}" y="${W + 2.4}" font-size="2.4" fill="#dfeee3" text-anchor="end" opacity=".7">ataque →</text>` : ""}
+    ${inner}</svg>`;
+}
+function possessionChart(series, ca, cb) {
+  const pts = series.filter(p => p[1] !== null);
+  if (pts.length < 2) return '<p class="muted">Sin datos suficientes.</p>';
+  const W = 400, H = 120, x0 = pts[0][0], x1 = pts[pts.length - 1][0] || 1;
+  const X = m => (m - x0) / Math.max(1, x1 - x0) * W, Y = v => H - v / 100 * H;
+  const line = pts.map((p, i) => `${i ? "L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join("");
+  return `<svg viewBox="0 -4 ${W} ${H + 22}" style="width:100%"><rect x="0" y="0" width="${W}" height="${H / 2}" fill="${ca}" opacity=".08"/><rect x="0" y="${H / 2}" width="${W}" height="${H / 2}" fill="${cb}" opacity=".08"/>
+    <line x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" stroke="#93a39a" stroke-dasharray="3 3" stroke-width=".7"/>
+    <path d="${line}" fill="none" stroke="#e8efe9" stroke-width="1.6"/>
+    <text x="0" y="${H + 14}" font-size="10" fill="#93a39a">min ${x0}</text><text x="${W}" y="${H + 14}" font-size="10" fill="#93a39a" text-anchor="end">min ${x1}</text>
+    <text x="4" y="10" font-size="10" fill="#93a39a">100 %</text></svg><div class="tiny muted">Línea arriba = domina el primer equipo.</div>`;
+}
+function phaseBars(ph, name, color) {
+  const all = [...OFF, ...DEF].filter(p => ph && ph[p]);
+  const tot = all.reduce((a, p) => a + ph[p].seconds, 0) || 1;
+  return `<div style="margin-bottom:12px"><div class="tiny"><span class="sw" style="background:${color}"></span>${esc(name)}</div>
+    ${all.map(p => `<div class="row tiny" style="margin:3px 0"><span style="width:150px">${PHASE[p]}</span><div class="bar grow"><i style="width:${100 * ph[p].seconds / tot}%;background:${OFF.includes(p) ? "var(--accent)" : "#7aa7ff"}"></i></div><span style="width:44px;text-align:right">${mmss(ph[p].seconds)}</span></div>`).join("")}</div>`;
+}
+
+window.App = App;
+App.init();
