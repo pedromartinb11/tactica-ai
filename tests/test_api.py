@@ -117,3 +117,22 @@ def test_resume_from_checkpoints(video, tmp_path):
     b = run_tracking(path, AnalysisConfig(vision=cfg.vision), cal, checkpoint_dir=str(tmp_path), chunk_s=0.8)
     assert [f["t"] for f in a["frames"]] == [f["t"] for f in b["frames"]]
     assert sum(len(f["p"]) for f in a["frames"]) == sum(len(f["p"]) for f in b["frames"])
+
+
+def test_live_pipeline(client, video, monkeypatch):
+    """Directo simulado con un fichero: se analiza, se publica y se para."""
+    import threading
+    from tactica import db, live
+    path, w, h = video
+    m = client.post("/api/matches/live", json={"title": "Directo", "url": "https://example.com/x.m3u8"}).json()
+    mid = m["id"]
+    monkeypatch.setattr(live, "resolve_stream", lambda u: path)
+    assert db.claim_next_job() == mid
+    th = threading.Thread(target=live.run_live, args=(mid, 1.0))
+    th.start()
+    th.join(timeout=240)
+    assert not th.is_alive()
+    m = client.get(f"/api/matches/{mid}").json()
+    assert m["status"] == "done", m["message"]
+    r = client.get(f"/api/matches/{mid}/result").json()
+    assert r["meta"]["frames"] > 0  # sin modelo del campo no hay posiciones fiables, pero el flujo funciona

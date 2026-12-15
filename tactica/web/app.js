@@ -91,7 +91,8 @@ const App = {
     const ms = await this.api("/api/matches");
     const st = s => ({ done: '<span class="badge ok">Analizado</span>', error: '<span class="badge err">Error</span>',
       processing: '<span class="badge warn">Analizando</span>', queued: '<span class="badge warn">En cola</span>',
-      uploaded: '<span class="badge">Pendiente de calibrar</span>' }[s] || s);
+      uploaded: '<span class="badge">Pendiente de calibrar</span>', live: '<span class="badge err">● En directo</span>',
+      stopping: '<span class="badge warn">Parando directo</span>' }[s] || s);
     $("#view").innerHTML = `<h1>Partidos</h1><p class="sub">Sube un partido, calibra el campo y la IA hará el resto.</p>
       <div class="grid g-side">
         <div class="card list">${ms.length ? ms.map(m => `<div class="item" style="cursor:pointer" onclick="App.openMatch(${m.id})">
@@ -111,7 +112,13 @@ const App = {
             <div class="bar" style="margin:12px 0" hidden id="upb"><i style="width:0"></i></div>
             <div class="row"><button class="primary" type="submit">Subir</button><button type="button" onclick="App.demo()">Crear partido demo</button></div>
           </form>
-          <div id="imp"></div></div></div>`;
+          <div id="imp"></div>
+          <h2 style="margin-top:22px">Partido en directo</h2>
+          <p class="tiny muted">Pega el enlace de la emisión: YouTube en directo, RTMP o HLS (.m3u8). La app analiza mientras se juega y actualiza las estadísticas cada 30 segundos. Necesita GPU.</p>
+          <form id="livef"><input name="title" placeholder="Título (p. ej. J6 · Alcorcón B vs …)" required>
+            <input name="url" placeholder="https://www.youtube.com/watch?v=…  o  rtmp://…" required style="margin-top:8px">
+            <div class="grid g2"><div><label>Largo (m)</label><input name="pitch_length" type="number" value="105"></div><div><label>Ancho (m)</label><input name="pitch_width" type="number" value="68"></div></div>
+            <button class="primary" style="margin-top:10px">● Empezar directo</button></form></div></div>`;
     this.api("/api/imports").then(im => {
       if (!im.enabled) return;
       $("#imp").innerHTML = `<h2 style="margin-top:22px">Importar desde la carpeta de vídeos</h2>
@@ -125,7 +132,13 @@ const App = {
       });
     });
     $("#up").onsubmit = ev => { ev.preventDefault(); this.upload(new FormData(ev.target)); };
-    if (ms.some(m => ["processing", "queued"].includes(m.status))) this.poll = setInterval(() => this.renderMatches(), 5000);
+    $("#livef").onsubmit = async ev => {
+      ev.preventDefault();
+      const f = Object.fromEntries(new FormData(ev.target));
+      try { const m = await this.api("/api/matches/live", { method: "POST", json: { ...f, pitch_length: +f.pitch_length, pitch_width: +f.pitch_width } }); this.openMatch(m.id); }
+      catch (e) { this.toast(e.message); }
+    };
+    if (ms.some(m => ["processing", "queued", "live", "stopping"].includes(m.status))) this.poll = setInterval(() => this.renderMatches(), 5000);
   },
 
   upload(fd) {
@@ -148,11 +161,19 @@ const App = {
     this.match = await this.api(`/api/matches/${id}`);
     this.result = null;
     const m = this.match;
-    if (m.status === "done") {
-      this.result = await this.api(`/api/matches/${id}/result`);
-      this.tab = tab || (["resumen", "fases", "mapas", "debilidades", "eventos", "vista2d"].includes(this.tab) ? this.tab : "resumen");
-    } else this.tab = (m.status === "uploaded" || m.status === "error") ? "calibrar" : "estado";
+    const isLive = ["live", "stopping"].includes(m.status);
+    if (m.status === "done" || isLive) {
+      try { this.result = await this.api(`/api/matches/${id}/result`); } catch (e) { this.result = null; }
+    }
+    if (this.result) this.tab = tab || (["resumen", "fases", "mapas", "debilidades", "eventos", "vista2d"].includes(this.tab) ? this.tab : "resumen");
+    else this.tab = (m.status === "uploaded" || m.status === "error") ? "calibrar" : "estado";
     this.renderMatch();
+    if (isLive) this.poll = setInterval(async () => {
+      if (["eventos", "calibrar"].includes(this.tab)) return;  // no interrumpir mientras se edita
+      const n = await this.api(`/api/matches/${id}`);
+      if (n.status !== "live") { clearInterval(this.poll); return this.openMatch(id, this.tab); }
+      try { this.result = await this.api(`/api/matches/${id}/result`); this.match = n; this.renderMatch(); } catch (e) {}
+    }, 30000);
   },
 
   renderMatch() {
@@ -160,15 +181,16 @@ const App = {
     const tabs = r ? [["resumen", "Resumen"], ["fases", "Fases y clips"], ["mapas", "Mapas del campo"], ["debilidades", "Debilidades"],
       ["eventos", "Eventos"], ["vista2d", "Vista 2D"]] : [];
     if (m.has_video && m.status !== "processing" && m.status !== "queued") tabs.push(["calibrar", r ? "Recalibrar" : "Calibrar y analizar"]);
-    if (!r && (m.status === "processing" || m.status === "queued")) tabs.unshift(["estado", "Estado"]);
+    if (!r && ["processing", "queued", "live"].includes(m.status)) tabs.unshift(["estado", "Estado"]);
     $("#view").innerHTML = `<div class="row" style="justify-content:space-between"><div><h1>${esc(m.title)}</h1>
         <p class="sub">${esc(m.match_date || "")} ${m.duration ? "· " + mmss(m.duration) : ""} · ${esc(m.message || "")}</p></div>
-        <div class="row"><button onclick="App.go('matches')">← Partidos</button><button class="danger" onclick="App.del()">Borrar</button></div></div>
+        <div class="row">${m.status === "live" ? `<span class="badge err">● EN DIRECTO</span><button class="danger" onclick="App.stopLive()">Parar directo</button>` : ""}<button onclick="App.go('matches')">← Partidos</button><button class="danger" onclick="App.del()">Borrar</button></div></div>
       <div class="tabs">${tabs.map(([k, l]) => `<button class="${this.tab === k ? "on" : ""}" onclick="App.setTab('${k}')">${l}</button>`).join("")}</div>
       <div id="tabv"></div>`;
     this.renderTab();
   },
   setTab(t) { this.tab = t; this.renderMatch(); },
+  async stopLive() { if (!confirm("¿Parar el directo? Se guarda todo lo analizado.")) return; await this.api(`/api/matches/${this.match.id}/stop`, { method: "POST" }); this.toast("Parando…"); },
   async del() { if (!confirm("¿Borrar el partido y todos sus datos?")) return; await this.api(`/api/matches/${this.match.id}`, { method: "DELETE" }); this.go("matches"); },
 
   renderTab() {
@@ -187,7 +209,8 @@ const App = {
     $("#stale").innerHTML = staleMsg(m);
     this.poll = setInterval(async () => {
       const n = await this.api(`/api/matches/${m.id}`);
-      if (n.status !== "processing" && n.status !== "queued") { clearInterval(this.poll); this.openMatch(m.id); }
+      if (!["processing", "queued"].includes(n.status) && !(n.status === "live" && !this.result)) { clearInterval(this.poll); this.openMatch(m.id); }
+      else if (n.status === "live") { try { await this.api(`/api/matches/${m.id}/result`); clearInterval(this.poll); this.openMatch(m.id); } catch (e) {} }
       else { this.match = n; el.querySelector(".bar i").style.width = (n.progress * 100) + "%"; el.querySelector("p.muted").textContent = n.message; $("#stale").innerHTML = staleMsg(n); }
     }, 3000);
   },

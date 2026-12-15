@@ -13,6 +13,8 @@ estable (sin saltos) y no acumule deriva.
 """
 from __future__ import annotations
 
+import os
+
 import cv2
 import numpy as np
 
@@ -83,31 +85,69 @@ class KeypointModel:
         conf = r.keypoints.conf[i].cpu().numpy() if r.keypoints.conf is not None else np.ones(len(xy))
         return xy, conf
 
+    def correspondences(self, frame: np.ndarray, L: float, W: float, min_conf: float = 0.5):
+        out = self(frame)
+        if out is None:
+            return np.zeros((0, 2)), np.zeros((0, 2))
+        xy, conf = out
+        h, w = frame.shape[:2]
+        ok = (conf >= min_conf) & (xy[:, 0] > 1) & (xy[:, 1] > 1) & (xy[:, 0] < w - 1) & (xy[:, 1] < h - 1)
+        return xy[ok], layout32(L, W)[ok]
+
+
+def make_pitch_model(vision_cfg):
+    """El mejor reconocedor de campo disponible: PnLCalib (57 puntos + 23 líneas) o YOLO-pose (32 puntos)."""
+    pnl_dir = os.environ.get("TACTICA_PNL_DIR")
+    if pnl_dir and os.path.exists(os.path.join(pnl_dir, "SV_kp")):
+        from .pnl_backend import PnLModel
+        return PnLModel(os.path.join(pnl_dir, "repo"), os.path.join(pnl_dir, "SV_kp"),
+                        os.path.join(pnl_dir, "SV_lines"), vision_cfg.device)
+    if vision_cfg.pitch_weights:
+        return KeypointModel(vision_cfg.pitch_weights, vision_cfg.device)
+    return None
+
+
+def homography_from_correspondences(src, dst, img_shape, L, W, min_points=4):
+    """Homografía imagen→campo robusta. None si no es fiable.
+
+    Comprobaciones (inspiradas en pitch-replay): puntos suficientes y repartidos, RANSAC,
+    error de reproyección, sin reflejo, y todo el césped visible por delante del horizonte.
+    """
+    if src is None or len(src) < min_points:
+        return None
+    hull = cv2.convexHull(np.asarray(dst, np.float32))
+    if cv2.contourArea(hull) < 60.0:
+        return None
+    H, inl = cv2.findHomography(np.asarray(src, float), np.asarray(dst, float), cv2.RANSAC, 1.5)
+    if H is None or inl is None or inl.sum() < min_points:
+        return None
+    inl = inl.ravel().astype(bool)
+    if inl.sum() >= 5 and inl.mean() < 0.6:
+        return None  # demasiados puntos que no cuadran: detección poco fiable
+    err = float(np.mean(np.linalg.norm(project(H, src[inl]) - dst[inl], axis=1)))
+    if err > 2.0:
+        return None
+    h, w = img_shape[:2]
+    corners = np.array([[0, h * 0.35], [w, h * 0.35], [w, h], [0, h]], float)
+    den = np.c_[corners, np.ones(4)] @ H[2]
+    if not ((den > 0).all() or (den < 0).all()):
+        return None  # el horizonte cruza la zona de césped: homografía degenerada
+    if np.linalg.det(H[:2, :2]) * np.sign(den[0]) == 0:
+        return None
+    probe = project(H, [[w / 2, h * 0.9]])[0]
+    if not (-25 < probe[0] < L + 25 and -25 < probe[1] < W + 25):
+        return None
+    return H, int(inl.sum()), err
+
 
 def homography_from_keypoints(xy, conf, layout, img_shape, min_conf=0.5, min_points=4):
-    """Homografía imagen→campo a partir de puntos detectados. None si no es fiable."""
+    """Homografía imagen→campo a partir de los 32 puntos YOLO-pose. None si no es fiable."""
     if xy is None:
         return None
     h, w = img_shape[:2]
     ok = (conf >= min_conf) & (xy[:, 0] > 1) & (xy[:, 1] > 1) & (xy[:, 0] < w - 1) & (xy[:, 1] < h - 1)
-    if ok.sum() < min_points:
-        return None
-    src, dst = xy[ok], layout[ok]
-    # puntos de campo demasiado juntos o en línea → homografía inestable
-    hull = cv2.convexHull(dst.astype(np.float32))
-    if cv2.contourArea(hull) < 60.0:
-        return None
-    H, inl = cv2.findHomography(src, dst, cv2.RANSAC, 1.5)
-    if H is None or inl is None or inl.sum() < min_points:
-        return None
-    inl = inl.ravel().astype(bool)
-    err = float(np.mean(np.linalg.norm(project(H, src[inl]) - dst[inl], axis=1)))
-    # sanity: el centro-abajo de la imagen debe caer cerca del campo
-    probe = project(H, [[w / 2, h * 0.9]])[0]
-    L, W = layout[:, 0].max(), layout[:, 1].max()
-    if not (-25 < probe[0] < L + 25 and -25 < probe[1] < W + 25) or err > 2.0:
-        return None
-    return H, int(inl.sum()), err
+    return homography_from_correspondences(xy[ok], layout[ok], img_shape, layout[:, 0].max(), layout[:, 1].max(),
+                                           min_points)
 
 
 class _Motion:
@@ -219,12 +259,15 @@ class PitchMapper:
                     self.stats["anchor"] += 1
         H_kp = None
         if self.kp is not None and (self.n % self.kp_every == 0 or H_mot is None):
-            out = self.kp(frame)
-            if out is not None:
-                res = homography_from_keypoints(out[0], out[1], self.layout, frame.shape)
-                if res is not None:
-                    H_kp = res[0]
-                    self.kp_errors.append(res[2])
+            if hasattr(self.kp, "correspondences"):
+                src, dst = self.kp.correspondences(frame, self.L, self.W)
+                res = homography_from_correspondences(src, dst, frame.shape, self.L, self.W)
+            else:  # función simple (tests): devuelve (xy, conf) de los 32 puntos
+                out = self.kp(frame)
+                res = homography_from_keypoints(out[0], out[1], self.layout, frame.shape) if out is not None else None
+            if res is not None:
+                H_kp = res[0]
+                self.kp_errors.append(res[2])
         if H_kp is not None and H_mot is not None:
             H, src = self._fuse(H_kp, H_mot), "fused"
         elif H_kp is not None:

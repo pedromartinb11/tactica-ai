@@ -58,7 +58,12 @@ def run_once() -> bool:
         return False
     try:
         log.info("Procesando partido %s", mid)
-        process(mid)
+        m = db.get_match(mid)
+        if json.loads(m["config"] or "{}").get("live"):
+            from .live import run_live
+            run_live(mid)
+        else:
+            process(mid)
     except Exception as e:  # el error se muestra en la web
         log.error(traceback.format_exc())
         db.update_match(mid, status="error", message=f"Error en el análisis: {e}")
@@ -71,6 +76,8 @@ def loop(poll: float = 3.0, stop: threading.Event | None = None):
     # y se reanudan desde el último bloque de 5 min guardado
     with db.connect() as con:
         con.execute("UPDATE matches SET status='queued', message='Reanudando tras un corte…' WHERE status='processing'")
+        con.execute("UPDATE matches SET status='done', message='Directo interrumpido (se conserva lo analizado)' "
+                    "WHERE status IN ('live','stopping')")
     while not (stop and stop.is_set()):
         if not run_once():
             time.sleep(poll)

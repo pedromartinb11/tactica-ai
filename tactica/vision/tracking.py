@@ -13,7 +13,7 @@ import numpy as np
 
 from ..config import AnalysisConfig
 from ..pitch import homography_from_points, project, rough_homography
-from .pitch_mapper import KeypointModel, PitchMapper
+from .pitch_mapper import PitchMapper, make_pitch_model
 from .detector import Detector
 from .teams import OTHER, TeamClassifier
 from .tracker import ByteTracker
@@ -69,7 +69,7 @@ def run_tracking(video_path: str, cfg: AnalysisConfig, calibration: dict | None 
         H_calib, calib_err = homography_from_points(calibration["image_points"], calibration["pitch_points"])
         calib_quality = "buena" if calib_err < 1.0 else ("aceptable" if calib_err < 2.5 else "mala")
         ref_frame = read_frame(video_path, calibration.get("t", 0.0))
-    kp_model = KeypointModel(v.pitch_weights, v.device) if v.pitch_weights else None
+    kp_model = make_pitch_model(v)
     mapper = None
     if kp_model or v.camera_mode == "moving":
         mapper = PitchMapper(L, W, kp_model, anchor=(ref_frame, H_calib) if H_calib is not None else None,

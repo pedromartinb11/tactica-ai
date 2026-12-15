@@ -32,9 +32,38 @@ def install():
         open(tag, "w").close()
 
 
+# Modelos de fútbol ya entrenados (proyecto roboflow/sports, MIT): no hace falta cuenta ni entrenar.
+PRETRAINED = {
+    "futbol.pt": "17PXFNlx-jI7VjVo_vQnB1sONjRyvoB-q",   # jugadores, porteros, árbitros y balón
+    "balon.pt": "1isw4wx-MK9h9LMr36VvIWlJD6ppUvw7V",    # balón (específico, más preciso)
+    "campo.pt": "1Ma5Kt86tgpdjCTKfum79YMgNnSjcoOyf",    # 32 puntos del campo
+}
+
+
+def download_models():
+    for name, gid in PRETRAINED.items():
+        dst = f"{BASE}/modelos/{name}"
+        if not os.path.exists(dst) or os.path.getsize(dst) < 1_000_000:
+            print(f"⬇️  Descargando modelo {name}…")
+            r = sh(f"gdown -q -O '{dst}' 'https://drive.google.com/uc?id={gid}'")
+            if r.returncode != 0 or not os.path.exists(dst):
+                print(f"   ⚠️ No se pudo descargar {name}: {r.stderr[-300:]}")
+    if os.environ.get("TACTICA_PRECISION") == "1":
+        pnl = "/content/pnl"
+        if not os.path.exists(f"{pnl}/SV_lines"):
+            print("⬇️  Modo precisión: descargando PnLCalib (HRNet, ~530 MB)…")
+            sh(f"git clone -q --depth 1 https://github.com/mguti97/PnLCalib {pnl}/repo")
+            for w in ("SV_kp", "SV_lines"):
+                sh(f"wget -q -O {pnl}/{w} https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/{w}")
+        if os.path.exists(f"{pnl}/SV_lines"):
+            os.environ["TACTICA_PNL_DIR"] = pnl
+            print("✅ Modo precisión activado (PnLCalib: 57 puntos + 23 líneas)")
+
+
 def env():
     for d in ("videos", "datos", "modelos"):
         os.makedirs(f"{BASE}/{d}", exist_ok=True)
+    download_models()
     os.environ["TACTICA_DATA"] = f"{BASE}/datos"
     os.environ["TACTICA_IMPORT_DIR"] = f"{BASE}/videos"
     os.environ["TACTICA_SQLITE_WAL"] = "0"
@@ -42,10 +71,13 @@ def env():
         os.environ["TACTICA_PITCH_WEIGHTS"] = f"{BASE}/modelos/campo.pt"
         print("✅ Detección automática del campo activada")
     else:
-        print("ℹ️  Sin modelo del campo: ejecuta la celda «Modelo del campo» una vez para activarlo")
+        print("⚠️  Sin modelo del campo: el mapeo será manual")
     if os.path.exists(f"{BASE}/modelos/futbol.pt"):
         os.environ["TACTICA_WEIGHTS"] = f"{BASE}/modelos/futbol.pt"
-        print("✅ Detector de fútbol propio activado")
+        print("✅ Detector de jugadores/porteros/árbitros activado")
+    if os.path.exists(f"{BASE}/modelos/balon.pt"):
+        os.environ["TACTICA_BALL_WEIGHTS"] = f"{BASE}/modelos/balon.pt"
+        print("✅ Detector de balón activado")
 
 
 def start():

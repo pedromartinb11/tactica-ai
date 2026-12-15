@@ -180,6 +180,38 @@ def import_video(r: ImportReq, u=Depends(current_user)):
     return _public(db.get_match(mid))
 
 
+class LiveReq(BaseModel):
+    title: str
+    url: str = Field(min_length=8)
+    match_date: str = ""
+    pitch_length: float = 105.0
+    pitch_width: float = 68.0
+
+
+@app.post("/api/matches/live")
+def start_live(r: LiveReq, u=Depends(current_user)):
+    """Partido en directo desde una emisión (RTMP, HLS .m3u8 o enlace de YouTube en directo)."""
+    if not r.url.startswith(("rtmp://", "rtmps://", "http://", "https://", "srt://")):
+        raise HTTPException(400, "Enlace de emisión no válido")
+    cfg = AnalysisConfig()
+    cfg.vision.camera_mode = "moving"
+    cfg.pitch.length, cfg.pitch.width = r.pitch_length, r.pitch_width
+    d = cfg.to_dict()
+    d["live"] = {"url": r.url}
+    mid = db.create_match(u["club_id"], r.title, r.match_date, "", d)
+    db.update_match(mid, status="queued", message="Conectando con el directo…")
+    return _public(db.get_match(mid))
+
+
+@app.post("/api/matches/{mid}/stop")
+def stop_live(mid: int, u=Depends(current_user)):
+    m = _match(mid, u)
+    if m["status"] != "live":
+        raise HTTPException(409, "Este partido no está en directo")
+    db.update_match(mid, status="stopping", message="Parando el directo…")
+    return {"ok": True}
+
+
 @app.post("/api/matches/demo")
 def demo(u=Depends(current_user)):
     """Partido sintético para enseñar la app sin vídeo real."""
@@ -285,20 +317,18 @@ _PITCH_MODEL = {}
 
 
 def _pitch_model():
-    w = os.environ.get("TACTICA_PITCH_WEIGHTS")
-    if not w or not os.path.exists(w):
-        return None
     if "m" not in _PITCH_MODEL:
         from .config import VisionConfig
-        from .vision.pitch_mapper import KeypointModel
-        _PITCH_MODEL["m"] = KeypointModel(w, VisionConfig().resolve().device)
+        from .vision.pitch_mapper import make_pitch_model
+        _PITCH_MODEL["m"] = make_pitch_model(VisionConfig().resolve())
     return _PITCH_MODEL["m"]
 
 
 @app.get("/api/pitchmodel")
 def pitch_model_status(u=Depends(current_user)):
     w = os.environ.get("TACTICA_PITCH_WEIGHTS")
-    return {"available": bool(w and os.path.exists(w))}
+    pnl = os.environ.get("TACTICA_PNL_DIR")
+    return {"available": bool((w and os.path.exists(w)) or (pnl and os.path.exists(os.path.join(pnl, "SV_kp"))))}
 
 
 @app.get("/api/matches/{mid}/autocalib")
@@ -306,7 +336,7 @@ def autocalib(mid: int, t: float = 0.0, u=Depends(current_user)):
     """Detecta el campo en el fotograma `t` con el modelo de puntos clave y devuelve las líneas."""
     import numpy as np
     from .pitch import project
-    from .vision.pitch_mapper import homography_from_keypoints, layout32
+    from .vision.pitch_mapper import homography_from_correspondences
     from .vision.tracking import read_frame
     m = _match(mid, u)
     model = _pitch_model()
@@ -315,12 +345,11 @@ def autocalib(mid: int, t: float = 0.0, u=Depends(current_user)):
     cfg = AnalysisConfig.from_dict(json.loads(m["config"]))
     L, W = cfg.pitch.length, cfg.pitch.width
     img = read_frame(str(db.match_dir(mid) / m["video_name"]), t)
-    out = model(img)
-    lay = layout32(L, W)
-    res = homography_from_keypoints(out[0], out[1], lay, img.shape) if out else None
+    src, dst = model.correspondences(img, L, W)
+    res = homography_from_correspondences(src, dst, img.shape, L, W)
     if res is None:
-        n = int((out[1] >= 0.5).sum()) if out else 0
-        return {"ok": False, "points": n, "message": f"Solo se reconocen {n} puntos del campo en este fotograma"}
+        n = len(src)
+        return {"ok": False, "points": n, "message": f"Solo se reconocen {n} puntos fiables del campo en este fotograma"}
     H, n, err = res
     lm = landmarks(L, W)
     Hinv = np.linalg.inv(H)
@@ -371,6 +400,7 @@ def result(mid: int, u=Depends(current_user)):
     r = summarize(base, events, json.loads(m["team_names"]))
     r["my_team"] = m["my_team"]
     r["has_video"] = bool(m["video_name"])
+    r["live"] = m["status"] in ("live", "stopping")
     return JSONResponse(r)
 
 

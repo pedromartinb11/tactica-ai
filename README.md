@@ -43,6 +43,19 @@ El vídeo se analiza en bloques de 5 minutos que se guardan en Drive: si Colab s
 
 Puedes probar la app sin vídeo con el botón **«Crear partido demo»**.
 
+## 2b. Modelos, mapeo del campo y directo
+
+**Modelos.** En Colab se descargan solos: detector de jugadores/porteros/árbitros, detector de balón y modelo de 32 puntos del campo, todos ya entrenados para fútbol (proyecto `roboflow/sports`, MIT). No hace falta cuenta de Roboflow.
+
+**Mapeo del campo**, de menos a más preciso:
+1. Calibración manual de un fotograma + seguimiento del movimiento de cámara.
+2. **Automático (por defecto):** el modelo de 32 puntos reconoce el campo en cada fotograma; se ignoran las líneas que no son blancas (fútbol 7) y se fusiona con el movimiento de cámara para que no haya saltos ni deriva. Comprobaciones de robustez: puntos repartidos, RANSAC, error < 2 m, sin reflejos y horizonte fuera del césped.
+3. **Modo precisión** (`PRECISION = True` en Colab): PnLCalib / «No Bells, Just Whistles» (Gutiérrez-Pérez y Agudo, CVPR 2024): 57 puntos + 23 líneas con HRNet, estado del arte abierto en SoccerNet. Se usan sus puntos con las medidas reales de tu campo. Código GPL-2.0, se descarga aparte (no forma parte de este repositorio); pesos CC BY 4.0.
+
+**Directo.** Pega un enlace de YouTube en directo, RTMP o HLS (.m3u8) en «Partido en directo». La app analiza unos 5 fotogramas por segundo (salta fotogramas si va justa para no acumular retraso), recalcula estadísticas, fases y debilidades cada 30 s y graba la emisión para ver los clips. Necesita GPU durante todo el partido.
+
+Ideas tomadas de [pitch-replay](https://github.com/Sujar-Henry/pitch-replay) (MIT): validación de homografías (horizonte, reflejo, puntos en posición general).
+
 ## 3. Instalación local o en servidor
 
 ```bash
