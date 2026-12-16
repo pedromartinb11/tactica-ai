@@ -97,14 +97,27 @@ def start():
     return None
 
 
-def watch(url):
+def google_link():
+    """Enlace por el proxy de Colab: solo funciona para tu cuenta de Google, pero no depende de Cloudflare."""
+    try:
+        from google.colab.output import eval_js
+        return eval_js("google.colab.kernel.proxyPort(8000, {'cache': false})")
+    except Exception:
+        return None
+
+
+def watch(url, glink=None):
     """Bucle de vigilancia: mientras esta celda está en marcha, Colab no da la sesión por inactiva."""
     from IPython.display import HTML, clear_output, display
     db = f"{BASE}/datos/tactica.db"
     while True:
         clear_output(wait=True)
-        display(HTML(f'<h3>👉 <a href="{url}" target="_blank">{url}</a></h3>'
-                     '<p>Deja esta celda en marcha y la pestaña abierta mientras analizas. '
+        links = ""
+        if glink:
+            links += f'<h3>👉 <a href="{glink}" target="_blank">Abrir la app (enlace de Google)</a></h3>'
+        if url:
+            links += f'<p>Enlace alternativo (sirve también en el móvil): <a href="{url}" target="_blank">{url}</a></p>'
+        display(HTML(links + '<p>Deja esta celda en marcha y la pestaña abierta mientras analizas. '
                      'Para parar la app: botón ■ de la celda.</p>'))
         try:
             con = sqlite3.connect(db, timeout=5)
@@ -128,8 +141,12 @@ def watch(url):
 install()
 env()
 url = start()
-if not url:
-    print("❌ No se pudo crear el enlace. Registro:", open("/content/tunnel.log").read()[-1500:])
+for _ in range(30):  # esperar a que la app responda antes de dar el enlace
+    if sh("curl -s -o /dev/null -w '%{http_code}' localhost:8000/").stdout == "200":
+        break
+    time.sleep(1)
+glink = google_link()
+if not url and not glink:
+    print("❌ No se pudo crear ningún enlace. Registro:", open("/content/tunnel.log").read()[-1500:])
 else:
-    print("La primera vez: «Crear cuenta de club». Los vídeos de TacticaAI/videos aparecen en «Importar».")
-    watch(url)
+    watch(url, glink)
