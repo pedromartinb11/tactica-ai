@@ -31,6 +31,12 @@ def landmarks(L: float = 105.0, W: float = 68.0) -> dict[str, tuple[float, float
         "circle_top": (L / 2, cy - CIRCLE_R), "circle_bottom": (L / 2, cy + CIRCLE_R),
         "circle_left": (L / 2 - CIRCLE_R, cy), "circle_right": (L / 2 + CIRCLE_R, cy),
     }
+    d45 = CIRCLE_R * np.sqrt(0.5)
+    pts.update({  # círculo central a 45°
+        "circle_top_left": (L / 2 - d45, cy - d45), "circle_top_right": (L / 2 + d45, cy - d45),
+        "circle_bottom_left": (L / 2 - d45, cy + d45), "circle_bottom_right": (L / 2 + d45, cy + d45),
+    })
+    arc_y = float(np.sqrt(CIRCLE_R ** 2 - (PENALTY_DEPTH - PENALTY_SPOT) ** 2))  # media luna ∩ línea del área
     for side, x0, sgn in (("left", 0.0, 1), ("right", L, -1)):
         pts.update({
             f"{side}_box_top_line": (x0, cy - pa), f"{side}_box_bottom_line": (x0, cy + pa),
@@ -40,8 +46,54 @@ def landmarks(L: float = 105.0, W: float = 68.0) -> dict[str, tuple[float, float
             f"{side}_six_top_corner": (x0 + sgn * GOAL_AREA_DEPTH, cy - ga),
             f"{side}_six_bottom_corner": (x0 + sgn * GOAL_AREA_DEPTH, cy + ga),
             f"{side}_penalty_spot": (x0 + sgn * PENALTY_SPOT, cy),
+            # media luna (semicírculo del área)
+            f"{side}_arc_top": (x0 + sgn * PENALTY_DEPTH, cy - arc_y),
+            f"{side}_arc_bottom": (x0 + sgn * PENALTY_DEPTH, cy + arc_y),
+            f"{side}_arc_apex": (x0 + sgn * (PENALTY_SPOT + CIRCLE_R), cy),
+            # palos (base)
+            f"{side}_post_top": (x0, cy - GOAL_WIDTH / 2), f"{side}_post_bottom": (x0, cy + GOAL_WIDTH / 2),
         })
     return {k: (float(v[0]), float(v[1])) for k, v in pts.items()}
+
+
+def pitch_polylines(L: float = 105.0, W: float = 68.0) -> list[np.ndarray]:
+    """Todas las líneas del campo como polilíneas en metros (para dibujarlas sobre la imagen)."""
+    cy = W / 2
+    lines = [np.array([[0, 0], [L, 0], [L, W], [0, W], [0, 0]], float),
+             np.array([[L / 2, 0], [L / 2, W]], float)]
+    a = np.linspace(0, 2 * np.pi, 73)
+    lines.append(np.c_[L / 2 + CIRCLE_R * np.cos(a), cy + CIRCLE_R * np.sin(a)])
+    for x0, s in ((0.0, 1), (L, -1)):
+        for d, hw in ((PENALTY_DEPTH, PENALTY_WIDTH / 2), (GOAL_AREA_DEPTH, GOAL_AREA_WIDTH / 2)):
+            lines.append(np.array([[x0, cy - hw], [x0 + s * d, cy - hw], [x0 + s * d, cy + hw], [x0, cy + hw]], float))
+        ang = np.arccos((PENALTY_DEPTH - PENALTY_SPOT) / CIRCLE_R)
+        t = np.linspace(-ang, ang, 25)
+        lines.append(np.c_[x0 + s * (PENALTY_SPOT + CIRCLE_R * np.cos(t)), cy + CIRCLE_R * np.sin(t)])
+    return lines
+
+
+def project_polylines(H_img2pitch: np.ndarray, lines: list[np.ndarray], ref_pitch_pts=None) -> list[list]:
+    """Proyecta polilíneas del campo a la imagen descartando lo que queda «detrás» de la cámara."""
+    Hinv = np.linalg.inv(H_img2pitch)
+    sign = 1.0
+    if ref_pitch_pts is not None and len(ref_pitch_pts):
+        w = np.c_[np.asarray(ref_pitch_pts, float), np.ones(len(ref_pitch_pts))] @ Hinv[2]
+        sign = float(np.sign(np.median(w))) or 1.0
+    out = []
+    for ln in lines:
+        hom = np.c_[ln, np.ones(len(ln))] @ Hinv.T
+        ok = hom[:, 2] * sign > 1e-6
+        seg = []
+        for p, k in zip(hom, ok):
+            if k:
+                seg.append([round(float(p[0] / p[2]), 1), round(float(p[1] / p[2]), 1)])
+            elif len(seg) > 1:
+                out.append(seg); seg = []
+            else:
+                seg = []
+        if len(seg) > 1:
+            out.append(seg)
+    return out
 
 
 def homography_from_points(image_pts: list, pitch_pts: list) -> tuple[np.ndarray, float]:

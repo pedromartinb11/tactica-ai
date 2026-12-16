@@ -64,22 +64,32 @@ def run_tracking(video_path: str, cfg: AnalysisConfig, calibration: dict | None 
     # --- calibración: automática (modelo de puntos del campo) + manual (opcional) + movimiento ---
     calib_quality = "aproximada"
     calib_err = None
-    H_calib, ref_frame = None, None
-    if calibration and len(calibration.get("image_points", [])) >= 4:
-        H_calib, calib_err = homography_from_points(calibration["image_points"], calibration["pitch_points"])
-        calib_quality = "buena" if calib_err < 1.0 else ("aceptable" if calib_err < 2.5 else "mala")
-        ref_frame = read_frame(video_path, calibration.get("t", 0.0))
-    kp_model = make_pitch_model(v)
+    H_calib = None
+    kfs = (calibration or {}).get("keyframes") or ([calibration] if calibration and calibration.get("image_points") else [])
+    anchors = []
+    for kf in kfs:
+        if len(kf.get("image_points", [])) >= 4:
+            H_k, e_k = homography_from_points(kf["image_points"], kf["pitch_points"])
+            anchors.append((read_frame(video_path, kf.get("t", 0.0)), H_k))
+            calib_err = e_k if calib_err is None else max(calib_err, e_k)
     mapper = None
-    if kp_model or v.camera_mode == "moving":
-        mapper = PitchMapper(L, W, kp_model, anchor=(ref_frame, H_calib) if H_calib is not None else None,
-                             use_motion=v.camera_mode == "moving" or kp_model is not None)
-        if kp_model:
-            calib_quality = "automática"
-    if H_calib is None and kp_model is None:
-        H_calib = rough_homography(read_frame(video_path, (first + last) / 2 / fps), L, W)
-        if mapper:
-            mapper = PitchMapper(L, W, None, anchor=(read_frame(video_path, first / fps), H_calib))
+    if anchors:
+        H_calib = anchors[0][1]
+        calib_quality = "buena" if calib_err < 1.0 else ("aceptable" if calib_err < 2.5 else "mala")
+        calib_quality += f" ({len(anchors)} fotogramas)"
+        if v.camera_mode == "moving" or len(anchors) > 1:
+            # calibración manual: manda sobre el modelo automático (que puede equivocarse en este ángulo)
+            mapper = PitchMapper(L, W, None, anchors=anchors, use_motion=True)
+    else:
+        kp_model = make_pitch_model(v)
+        if kp_model or v.camera_mode == "moving":
+            mapper = PitchMapper(L, W, kp_model, use_motion=v.camera_mode == "moving" or kp_model is not None)
+            if kp_model:
+                calib_quality = "automática"
+        if kp_model is None:
+            H_calib = rough_homography(read_frame(video_path, (first + last) / 2 / fps), L, W)
+            if mapper:
+                mapper = PitchMapper(L, W, None, anchor=(read_frame(video_path, first / fps), H_calib))
 
     teams = TeamClassifier(v.color_samples_per_track)
     roles_by_track: dict[int, list[int]] = defaultdict(list)

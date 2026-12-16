@@ -120,3 +120,31 @@ def test_mapper_tracks_moving_camera():
     assert np.median(errors) < 0.6, errors
     assert errors.max() < 3.0, (errors.max(), sources[int(errors.argmax())])
     assert "motion" in sources and ("keypoints" in sources or "fused" in sources)
+
+
+def test_mapper_with_manual_keyframes_only():
+    """Cámara que gira desde la grada, sin modelo automático: 3 fotogramas calibrados a mano."""
+    tex, M = make_texture_on_pitch()
+
+    def frame_for(H_p2i):
+        world = cv2.warpPerspective(tex, H_p2i @ np.linalg.inv(M), (IMG_W, IMG_H))
+        f = render(H_p2i, tex)
+        m = world.sum(2) > 0
+        f[m] = world[m]
+        return f
+
+    anchors = []
+    for pan in (20, 50, 80):
+        H_p2i = camera_H(pan, 1.4)
+        anchors.append((frame_for(H_p2i), np.linalg.inv(H_p2i)))
+    mapper = PitchMapper(L, W, None, anchors=anchors)
+    errors = []
+    for k, pan in enumerate(np.r_[np.linspace(15, 85, 60), np.linspace(85, 40, 30)]):
+        H_p2i = camera_H(pan, 1.3 + 0.2 * np.sin(k / 9))
+        H, src = mapper.update(frame_for(H_p2i))
+        truth = np.array([[pan, W / 2]])
+        errors.append(float(np.linalg.norm(project(H, project(H_p2i, truth)) - truth)))
+    errors = np.array(errors)
+    assert np.median(errors) < 0.5, errors
+    assert errors.max() < 2.5, errors.max()
+    assert mapper.stats["anchor"] > 0

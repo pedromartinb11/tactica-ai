@@ -107,7 +107,7 @@ def make_pitch_model(vision_cfg):
     return None
 
 
-def homography_from_correspondences(src, dst, img_shape, L, W, min_points=4):
+def homography_from_correspondences(src, dst, img_shape, L, W, min_points=6):
     """Homografía imagen→campo robusta. None si no es fiable.
 
     Comprobaciones (inspiradas en pitch-replay): puntos suficientes y repartidos, RANSAC,
@@ -140,7 +140,7 @@ def homography_from_correspondences(src, dst, img_shape, L, W, min_points=4):
     return H, int(inl.sum()), err
 
 
-def homography_from_keypoints(xy, conf, layout, img_shape, min_conf=0.5, min_points=4):
+def homography_from_keypoints(xy, conf, layout, img_shape, min_conf=0.5, min_points=6):
     """Homografía imagen→campo a partir de los 32 puntos YOLO-pose. None si no es fiable."""
     if xy is None:
         return None
@@ -171,23 +171,27 @@ class _Motion:
 
     def match(self, a, b):
         """H que lleva coordenadas de imagen de `a` a las de `b` (o None)."""
+        return self.match_n(a, b)[0]
+
+    def match_n(self, a, b):
+        """(H, nº de coincidencias buenas) o (None, 0)."""
         kp1, des1, s = a
         kp2, des2, _ = b
         if des1 is None or des2 is None or len(kp1) < 12 or len(kp2) < 12:
-            return None
+            return None, 0
         good = []
         for m_n in self.matcher.knnMatch(des1, des2, k=2):
             if len(m_n) == 2 and m_n[0].distance < 0.75 * m_n[1].distance:
                 good.append(m_n[0])
         if len(good) < 12:
-            return None
+            return None, 0
         p1 = np.float32([kp1[m.queryIdx].pt for m in good])
         p2 = np.float32([kp2[m.trainIdx].pt for m in good])
         H, inl = cv2.findHomography(p1, p2, cv2.RANSAC, 3.0)
         if H is None or inl.sum() < 10:
-            return None
+            return None, 0
         S = np.diag([s, s, 1.0])
-        return np.linalg.inv(S) @ H @ S
+        return np.linalg.inv(S) @ H @ S, int(inl.sum())
 
     def step(self, frame, boxes):
         f = self.features(frame, boxes)
@@ -200,7 +204,7 @@ class PitchMapper:
     """Devuelve, para cada fotograma, la homografía imagen→campo y de dónde ha salido."""
 
     def __init__(self, L: float, W: float, keypoint_model=None, anchor: tuple | None = None,
-                 use_motion: bool = True, kp_every: int = 1, blend: float = 0.65):
+                 use_motion: bool = True, kp_every: int = 1, blend: float = 0.65, anchors: list | None = None):
         self.L, self.W = L, W
         self.layout = layout32(L, W)
         self.kp = keypoint_model
@@ -209,16 +213,27 @@ class PitchMapper:
         self.blend = blend
         self.motion = _Motion() if use_motion else None
         self.H = None  # imagen(prev)→campo
-        self.anchor = None  # (features, H) de la calibración manual
+        self.anchors = []  # [(features, H)] fotogramas calibrados a mano
         self.n = 0
         self.stats = {"keypoints": 0, "motion": 0, "fused": 0, "anchor": 0, "hold": 0, "none": 0}
         self.kp_errors = []
-        if anchor is not None:
-            ref_frame, H_ref = anchor
-            self.H = H_ref
-            if self.motion:
-                self.anchor = (self.motion.features(ref_frame, None), H_ref)
-                self.motion.prev = self.anchor[0]
+        refs = list(anchors or []) + ([anchor] if anchor is not None else [])
+        if refs and not self.motion:
+            self.motion = _Motion()
+        for ref_frame, H_ref in refs:
+            self.anchors.append((self.motion.features(ref_frame, None), H_ref))
+        if self.anchors:
+            self.H = self.anchors[0][1]
+            self.motion.prev = self.anchors[0][0]
+
+    def _best_anchor(self, feats):
+        """Re-engancha con el fotograma calibrado que más se parece al actual (sin deriva)."""
+        best, best_n = None, 0
+        for a_feats, H_a in self.anchors:
+            H_rel, n = self.motion.match_n(feats, a_feats)
+            if H_rel is not None and n > best_n:
+                best, best_n = H_a @ H_rel, n
+        return best if best_n >= 25 else None
 
     def _fuse(self, H_kp, H_mot):
         """Mezcla dos homografías en el espacio de imagen alrededor de la zona visible."""
@@ -251,11 +266,11 @@ class PitchMapper:
             H_cur_prev, feats = self.motion.step(frame, boxes)
             if H_cur_prev is not None and self.H is not None:
                 H_mot = self.H @ H_cur_prev
-            # re-anclar a la calibración manual de vez en cuando (limita la deriva)
-            if self.anchor is not None and (self.n % 15 == 0 or H_mot is None):
-                H_a = self.motion.match(feats, self.anchor[0])
+            # re-anclar a los fotogramas calibrados a mano (cada 10 pasos, o si se perdió la cadena)
+            if self.anchors and (self.n % 10 == 0 or H_mot is None):
+                H_a = self._best_anchor(feats)
                 if H_a is not None:
-                    H_mot = self.anchor[1] @ H_a
+                    H_mot = H_a
                     self.stats["anchor"] += 1
         H_kp = None
         if self.kp is not None and (self.n % self.kp_every == 0 or H_mot is None):

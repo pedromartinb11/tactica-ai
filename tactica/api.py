@@ -348,36 +348,61 @@ class Calibration(BaseModel):
     points: list[CalibPoint]
 
 
+def _keyframes(cal: dict | None) -> list[dict]:
+    """Calibración guardada como lista de fotogramas clave (compatible con el formato antiguo)."""
+    if not cal:
+        return []
+    if "keyframes" in cal:
+        return cal["keyframes"]
+    return [cal] if cal.get("image_points") else []
+
+
 @app.post("/api/matches/{mid}/calibration")
 def calibrate(mid: int, c: Calibration, u=Depends(current_user)):
+    """Guarda (o sustituye) la calibración de UN fotograma clave. Se pueden calibrar varios:
+    con cámara que gira, uno mirando a cada zona del campo."""
+    import numpy as np
+    from .pitch import pitch_polylines, project_polylines
     m = _match(mid, u)
     cfg = AnalysisConfig.from_dict(json.loads(m["config"]))
-    import numpy as np
-    lm = landmarks(cfg.pitch.length, cfg.pitch.width)
+    L, W = cfg.pitch.length, cfg.pitch.width
+    lm = landmarks(L, W)
     try:
         img = [p.img for p in c.points]
         pitch = [lm[p.landmark] for p in c.points]
         H, err = homography_from_points(img, pitch)
     except (KeyError, ValueError) as e:
         raise HTTPException(400, f"Calibración no válida: {e}")
-    cal = {"t": c.t, "image_points": img, "pitch_points": pitch, "landmarks": [p.landmark for p in c.points],
-           "error_m": round(err, 2)}
     hull = cv2.convexHull(np.float32(pitch))
-    spread = float(cv2.contourArea(hull)) / (cfg.pitch.length * cfg.pitch.width)
+    spread = float(cv2.contourArea(hull)) / (L * W)
     warning = None
-    if spread < 0.12:
-        warning = ("Los puntos están muy juntos: el error parece bajo, pero fuera de esa zona las líneas "
-                   "saldrán torcidas. Reparte los puntos por todo lo que se ve del campo (áreas y medio campo).")
-    cal["spread"] = round(spread, 3)
-    db.update_match(mid, calibration=cal)
-    # proyección inversa de todas las líneas, para que el usuario vea si encaja
-    from .pitch import project
-    Hinv = np.linalg.inv(H)
-    overlay = {k: project(Hinv, [v])[0].round(1).tolist() for k, v in lm.items()}
+    if spread < 0.06:
+        warning = ("Los puntos están muy juntos: fuera de esa zona las líneas saldrán torcidas. "
+                   "Marca puntos repartidos por todo lo que se ve (área, media luna, medio campo, círculo).")
+    kf = {"t": round(c.t, 2), "image_points": img, "pitch_points": pitch,
+          "landmarks": [p.landmark for p in c.points], "error_m": round(err, 2), "spread": round(spread, 3)}
+    kfs = [k for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None)
+           if abs(k["t"] - c.t) > 0.5]
+    kfs = sorted(kfs + [kf], key=lambda k: k["t"])
+    db.update_match(mid, calibration={"keyframes": kfs})
     quality = "buena" if err < 1 else ("aceptable" if err < 2.5 else "mala")
     if warning and quality == "buena":
         quality = "dudosa"
-    return {"error_m": round(err, 2), "quality": quality, "overlay": overlay, "warning": warning}
+    lines = project_polylines(H, pitch_polylines(L, W), pitch)
+    return {"error_m": round(err, 2), "quality": quality, "lines": lines, "warning": warning,
+            "keyframes": [{"t": k["t"], "n": len(k["landmarks"]), "error_m": k["error_m"]} for k in kfs]}
+
+
+class KfDel(BaseModel):
+    t: float
+
+
+@app.post("/api/matches/{mid}/calibration/delete")
+def calibration_delete(mid: int, r: KfDel, u=Depends(current_user)):
+    m = _match(mid, u)
+    kfs = [k for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None) if abs(k["t"] - r.t) > 0.5]
+    db.update_match(mid, calibration={"keyframes": kfs} if kfs else None)
+    return {"keyframes": [{"t": k["t"], "n": len(k["landmarks"]), "error_m": k["error_m"]} for k in kfs]}
 
 
 _PITCH_MODEL = {}
@@ -418,10 +443,8 @@ def autocalib(mid: int, t: float = 0.0, u=Depends(current_user)):
         n = len(src)
         return {"ok": False, "points": n, "message": f"Solo se reconocen {n} puntos fiables del campo en este fotograma"}
     H, n, err = res
-    lm = landmarks(L, W)
-    Hinv = np.linalg.inv(H)
-    overlay = {k: project(Hinv, [v])[0].round(1).tolist() for k, v in lm.items()}
-    return {"ok": True, "points": n, "error_m": round(err, 2), "overlay": overlay}
+    from .pitch import pitch_polylines, project_polylines
+    return {"ok": True, "points": n, "error_m": round(err, 2), "lines": project_polylines(H, pitch_polylines(L, W), dst)}
 
 
 class StartReq(BaseModel):
