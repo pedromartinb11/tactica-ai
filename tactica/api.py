@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 
 import cv2
+import numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -346,7 +347,38 @@ class CalibPoint(BaseModel):
 
 class Calibration(BaseModel):
     t: float
-    points: list[CalibPoint]
+    points: list[CalibPoint] = []
+    H: list[list[float]] | None = None   # mapeo ajustado a mano (imagen→campo); si viene, no se recalcula
+
+
+def _video_size(m) -> tuple[int, int]:
+    cap = cv2.VideoCapture(str(_video_path(m)))
+    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cap.release()
+    return w, h
+
+
+def _store_kfs(mid: int, m, kfs: list[dict], L: float, W: float) -> dict | None:
+    """Guarda los fotogramas clave y re-estima la cámara (posición y altura en la grada) con todos ellos."""
+    cam = None
+    if kfs:
+        try:
+            from .camera import Camera
+            w, h = _video_size(m)
+            c, info = Camera.fit([k["H"] for k in kfs if k.get("H")], w, h, L, W)
+            if c is not None:
+                cam = {**c.to_dict(), **info}
+        except Exception as e:  # nunca romper el guardado por esto
+            logging.getLogger("tactica").warning("No se pudo estimar la cámara: %s", e)
+    db.update_match(mid, calibration=({"keyframes": kfs, **({"camera": cam} if cam else {})} if kfs else None))
+    return cam
+
+
+def _cam_public(cam):
+    if not cam:
+        return None
+    return {k: cam.get(k) for k in ("height_m", "dist_touchline_m", "along_m", "side", "plausible", "consistent",
+                                    "px_error_per_kf")}
 
 
 def _keyframes(cal: dict | None) -> list[dict]:
@@ -371,10 +403,10 @@ def _kf_summary(kfs):
 
 @app.post("/api/matches/{mid}/calibration")
 def calibrate(mid: int, c: Calibration, u=Depends(current_user)):
-    """Guarda (o sustituye) la calibración de UN fotograma clave, con puntos y clics sobre líneas.
-    Con cámara que gira se calibran varios (uno por zona). También estima las medidas reales del campo."""
+    """Guarda (o sustituye) la calibración de UN fotograma clave, con puntos y clics sobre líneas,
+    o con un mapeo ajustado a mano arrastrando las líneas (`H`). Re-estima la cámara con todos."""
     import numpy as np
-    from .calibration import LINES
+    from .calibration import LINES, evaluate
     from .pitch import pitch_polylines, project_polylines
     m = _match(mid, u)
     cfg = AnalysisConfig.from_dict(json.loads(m["config"]))
@@ -388,31 +420,114 @@ def calibrate(mid: int, c: Calibration, u=Depends(current_user)):
             items.append({"img": p.img, "line": p.line})
         else:
             raise HTTPException(400, "Punto o línea desconocidos")
-    try:
-        kf = _fit_kf(items, L, W, c.t)
-    except ValueError as e:
-        raise HTTPException(400, f"Calibración no válida: {e}")
+    if c.H is not None:
+        H = np.array(c.H, float)
+        if H.shape != (3, 3) or not np.isfinite(H).all() or abs(np.linalg.det(H)) < 1e-15:
+            raise HTTPException(400, "Mapeo no válido")
+        H = H / H[2, 2]
+        ev = evaluate(H, items, L, W)
+        kf = {"t": round(c.t, 2), "items": items, "H": H.tolist(), "error_m": ev["error_m"] if items else None,
+              "spread": ev["spread"], "L_est": L, "W_est": W, "n": len(items), "manual": True}
+    else:
+        try:
+            kf = _fit_kf(items, L, W, c.t)
+        except ValueError as e:
+            raise HTTPException(400, f"Calibración no válida: {e}")
     warning = None
-    if kf["spread"] < 0.06:
+    if not kf.get("manual") and kf["spread"] < 0.06:
         warning = ("Los clics están muy juntos: fuera de esa zona las líneas saldrán torcidas. Marca también la "
-                   "banda cercana (con clics sobre la línea) y la línea de medio campo o el área.")
+                   "banda cercana (con clics sobre la línea) y la línea de medio campo o el área, o ajusta a mano arrastrando.")
     kfs = [k for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None) if abs(k["t"] - c.t) > 0.5]
     kfs = sorted(kfs + [kf], key=lambda k: k["t"])
-    db.update_match(mid, calibration={"keyframes": kfs})
+    cam = _store_kfs(mid, m, kfs, L, W)
     err = kf["error_m"]
-    quality = "buena" if err < 1 else ("aceptable" if err < 2.5 else "mala")
+    quality = ("ajustada a mano" if err is None else "buena" if err < 1 else ("aceptable" if err < 2.5 else "mala"))
     if warning and quality == "buena":
         quality = "dudosa"
     H = np.array(kf["H"])
     suggestion = None
-    plausible = 85 <= kf["L_est"] <= 112 and 45 <= kf["W_est"] <= 78 and err < 1.5
-    if plausible and (abs(kf["L_est"] - L) > 1.5 or abs(kf["W_est"] - W) > 1.5):
-        suggestion = {"L": kf["L_est"], "W": kf["W_est"]}
-    Ld, Wd = (kf["L_est"], kf["W_est"])
-    ref = [lm[i["landmark"]] for i in items if i.get("landmark")]
-    lines = project_polylines(H, pitch_polylines(Ld, Wd), ref)
+    if not kf.get("manual"):
+        plausible = 85 <= kf["L_est"] <= 112 and 45 <= kf["W_est"] <= 78 and err < 1.5
+        if plausible and (abs(kf["L_est"] - L) > 1.5 or abs(kf["W_est"] - W) > 1.5):
+            suggestion = {"L": kf["L_est"], "W": kf["W_est"]}
+    ref = [lm[i["landmark"]] for i in items if i.get("landmark")] or [[L / 2, W / 2]]
+    lines = project_polylines(H, pitch_polylines(kf["L_est"], kf["W_est"]), ref)
     return {"error_m": err, "quality": quality, "lines": lines, "warning": warning, "dims_suggestion": suggestion,
-            "keyframes": _kf_summary(kfs)}
+            "H": kf["H"], "camera": _cam_public(cam), "keyframes": _kf_summary(kfs)}
+
+
+@app.get("/api/pitch_polylines")
+def get_pitch_polylines(length: float = 105.0, width: float = 68.0):
+    """Líneas del campo en metros (para dibujar y arrastrar el mapeo en el navegador)."""
+    from .pitch import pitch_polylines
+    return [np.asarray(ln).round(3).tolist() for ln in pitch_polylines(length, width)]
+
+
+@app.get("/api/matches/{mid}/propose")
+def propose(mid: int, t: float, u=Depends(current_user)):
+    """Propone el mapeo de un momento cualquiera a partir de los fotogramas ya calibrados:
+    sigue el giro de la cámara fotograma a fotograma y lo encaja en la cámara fija estimada."""
+    from .vision.pitch_mapper import _Motion
+    from .vision.tracking import read_frame
+    m = _match(mid, u)
+    cal = json.loads(m["calibration"]) if m["calibration"] else None
+    kfs = [k for k in _keyframes(cal) if k.get("H")]
+    if not kfs:
+        raise HTTPException(409, "Calibra primero un fotograma")
+    cfg = AnalysisConfig.from_dict(json.loads(m["config"]))
+    L, W = cfg.pitch.length, cfg.pitch.width
+    camera = None
+    if cal.get("camera") and cal["camera"].get("plausible"):
+        from .camera import Camera
+        camera = Camera.from_dict(cal["camera"])
+        if abs(camera.L - L) > 0.5 or abs(camera.W - W) > 0.5:
+            camera = None
+    path = str(_video_path(m))
+    mot = _Motion()
+    cur = read_frame(path, t)
+    fc = mot.features(cur, None)
+    # 1) enganche directo con el fotograma calibrado más parecido (sin deriva)
+    best, best_n, best_kf = None, 0, None
+    for k in sorted(kfs, key=lambda k: abs(k["t"] - t))[:4]:
+        fk = mot.features(read_frame(path, k["t"]), None)
+        Hrel, n = mot.match_n(fc, fk)
+        if Hrel is not None and n > best_n:
+            best, best_n, best_kf = np.array(k["H"]) @ Hrel, n, k
+    how = "directo"
+    if best is None or best_n < 150:
+        # 2) seguir el giro de la cámara paso a paso desde el fotograma calibrado más cercano en el tiempo
+        k = min(kfs, key=lambda k: abs(k["t"] - t))
+        dt = t - k["t"]
+        step = 0.5 if abs(dt) <= 30 else 1.0
+        n_steps = int(abs(dt) / step)
+        if n_steps > 180:
+            if best is None:
+                raise HTTPException(409, f"Este momento está muy lejos ({abs(dt)/60:.0f} min) de los fotogramas calibrados "
+                                         "y la cámara mira a otra zona. Calibra uno más cerca.")
+        else:
+            H = np.array(k["H"], float)
+            prev = mot.features(read_frame(path, k["t"]), None)
+            lost = 0
+            for i in range(1, n_steps + 1):
+                ti = k["t"] + np.sign(dt) * i * step if i < n_steps else t
+                fi = mot.features(read_frame(path, ti), None) if i < n_steps else fc
+                Hrel, n = mot.match_n(fi, prev)
+                if Hrel is None:
+                    lost += 1
+                else:
+                    H = H @ Hrel
+                    H = H / H[2, 2]
+                    if camera is not None:
+                        H = camera.snap(H)
+                prev = fi
+            if best is None or best_n < 40 or lost <= n_steps * 0.2:
+                best, how, best_kf = H, f"siguiendo la cámara desde {k['t']:.0f} s", k
+    if camera is not None:
+        best = camera.snap(best)
+    best = best / best[2, 2]
+    from .pitch import pitch_polylines, project_polylines
+    return {"H": best.tolist(), "how": how, "from_t": best_kf["t"] if best_kf else None,
+            "lines": project_polylines(best, pitch_polylines(L, W), [[L / 2, W / 2]])}
 
 
 class Dims(BaseModel):
@@ -425,15 +540,20 @@ def set_pitch_dims(mid: int, d: Dims, u=Depends(current_user)):
     """Cambia las medidas del campo y recalcula todos los fotogramas calibrados con ellas."""
     m = _match(mid, u)
     cfg = json.loads(m["config"])
+    L0, W0 = cfg["pitch"]["length"], cfg["pitch"]["width"]
     cfg["pitch"]["length"], cfg["pitch"]["width"] = round(d.L, 1), round(d.W, 1)
     kfs = []
     for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None):
-        if k.get("items"):
+        if k.get("manual") and k.get("H"):  # ajustado a mano: se escala a las nuevas medidas
+            S = np.diag([d.L / L0, d.W / W0, 1.0])
+            kfs.append({**k, "H": (S @ np.array(k["H"])).tolist(), "L_est": d.L, "W_est": d.W})
+        elif k.get("items"):
             try:
                 kfs.append(_fit_kf(k["items"], d.L, d.W, k["t"], estimate=False))
             except ValueError:
                 pass
-    db.update_match(mid, config=cfg, calibration={"keyframes": kfs} if kfs else None)
+    db.update_match(mid, config=cfg)
+    _store_kfs(mid, m, kfs, d.L, d.W)
     return {"ok": True, "keyframes": _kf_summary(kfs)}
 
 
@@ -451,7 +571,8 @@ class KfDel(BaseModel):
 def calibration_delete(mid: int, r: KfDel, u=Depends(current_user)):
     m = _match(mid, u)
     kfs = [k for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None) if abs(k["t"] - r.t) > 0.5]
-    db.update_match(mid, calibration={"keyframes": kfs} if kfs else None)
+    cfg = AnalysisConfig.from_dict(json.loads(m["config"]))
+    _store_kfs(mid, m, kfs, cfg.pitch.length, cfg.pitch.width)
     return {"keyframes": _kf_summary(kfs)}
 
 

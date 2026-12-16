@@ -185,7 +185,7 @@ const App = {
 
   renderMatch() {
     const m = this.match, r = this.result;
-    const tabs = r ? [["resumen", "Resumen"], ["fases", "Fases y clips"], ["mapas", "Mapas del campo"], ["debilidades", "Debilidades"],
+    const tabs = r ? [["resumen", "Resumen"], ["informe", "Informe por equipo"], ["fases", "Fases y clips"], ["mapas", "Mapas del campo"], ["debilidades", "Debilidades"],
       ["eventos", "Eventos"], ["vista2d", "Vista 2D"]] : [];
     if (m.has_video && m.status !== "processing" && m.status !== "queued") tabs.push(["calibrar", r ? "Recalibrar" : "Calibrar y analizar"]);
     if (!r && ["processing", "queued", "live"].includes(m.status)) tabs.unshift(["estado", "Estado"]);
@@ -202,7 +202,7 @@ const App = {
 
   renderTab() {
     const fn = { estado: "tabEstado", calibrar: "tabCalibrar", resumen: "tabResumen", fases: "tabFases", mapas: "tabMapas",
-      debilidades: "tabDebilidades", eventos: "tabEventos", vista2d: "tab2D" }[this.tab];
+      informe: "tabInforme", debilidades: "tabDebilidades", eventos: "tabEventos", vista2d: "tab2D" }[this.tab];
     this[fn]($("#tabv"));
   },
 
@@ -228,102 +228,222 @@ const App = {
     const L = cfg.pitch.length, W = cfg.pitch.width;
     this.landmarks = await this.api(`/api/landmarks?length=${L}&width=${W}`);
     this.lineNames = this.lineNames || await this.api("/api/calib_lines");
-    // estado de calibración propio de cada partido: varios fotogramas clave, cada uno con sus puntos
+    this.plines = pitchLines(L, W);
+    // estado de calibración propio de cada partido: varios fotogramas clave, cada uno con sus puntos y su mapeo
     if (this.calib.mid !== m.id) {
       const kfs = ((m.calibration && (m.calibration.keyframes || (m.calibration.image_points ? [m.calibration] : []))) || [])
-        .map(k => ({ t: k.t, error: k.error_m, points: k.items || k.landmarks.map((lm, i) => ({ landmark: lm, img: k.image_points[i] })) }));
-      this.calib = { mid: m.id, t: kfs.length ? kfs[0].t : Math.min(600, Math.floor((m.duration || 60) / 2)), kfs, sel: null, lines: null };
+        .map(k => ({ t: k.t, error: k.error_m, H: k.H || null, manual: !!k.manual,
+          points: k.items || (k.landmarks || []).map((lm, i) => ({ landmark: lm, img: k.image_points[i] })) }));
+      this.calib = { mid: m.id, t: kfs.length ? kfs[0].t : Math.min(600, Math.floor((m.duration || 60) / 2)), kfs, sel: null,
+        lines: null, camera: m.calibration && m.calibration.camera, adjust: false };
     }
     const c = this.calib;
     c.t = Math.min(c.t, Math.max(0, Math.floor((m.duration || 60) - 1)));
-    el.innerHTML = `<div class="grid g-side">
-      <div class="card"><h2>1. Calibra 2–4 fotogramas</h2>
-        <p class="muted tiny">La cámara gira, así que calibra un fotograma por zona: <b>mirando al área izquierda, al centro y al área derecha</b>. En cada uno: <b>puntos</b> (toca un círculo blanco del plano y luego ese punto en la imagen; mínimo 4) y <b>líneas</b> (toca una línea del plano —se ilumina— y haz 2–4 clics en cualquier sitio de esa línea en la imagen; muy útil con la banda cercana, el medio campo y el círculo). Luego «Guardar este fotograma». La app también calcula las medidas reales del campo.</p>
-        <div class="row"><label style="margin:0">Momento</label><input type="range" id="ct" min="0" max="${Math.floor((m.duration || 60) - 1)}" value="${c.t}" class="grow" style="width:auto">
-          <button class="small" id="cm5">−5 s</button><button class="small" id="cp5">+5 s</button><span id="ctl">${mmss(c.t)}</span></div>
-        <div id="ckfs" class="chips" style="margin-top:8px"></div>
-        <div class="calib" style="margin-top:10px"><img id="cimg" alt="fotograma"><canvas id="ccv"></canvas></div>
+    el.innerHTML = `<div class="grid g-calib">
+      <div><div class="card">
+        <div class="row"><h2 style="margin:0">1. Calibra el campo</h2><span class="grow"></span><span id="ckfs" class="chips"></span></div>
+        <div class="row" style="margin-top:8px"><input type="range" id="ct" min="0" max="${Math.floor((m.duration || 60) - 1)}" value="${c.t}" class="grow" style="width:auto">
+          <button class="small" id="cm5">−5 s</button><button class="small" id="cp5">+5 s</button><b id="ctl">${mmss(c.t)}</b></div>
+        <div id="cbox" class="calibwrap">
+          <div class="ctools">
+            <button class="small ${c.adjust ? "on" : ""}" id="cadj" title="Arrastra las líneas o los puntos del mapeo para que encajen">✋ Ajustar a mano</button>
+            <button class="small" id="cprop" title="Calcula el mapeo de este momento a partir de los fotogramas ya calibrados">🎯 Proponer mapeo</button>
+            <button class="small" id="crl" title="Girar a la izquierda">⟲</button><button class="small" id="crr" title="Girar a la derecha">⟳</button>
+            <button class="small" id="ctu" title="Más perspectiva (fondo más pequeño)">◢ Persp. +</button><button class="small" id="ctd" title="Menos perspectiva">◣ Persp. −</button>
+            <button class="small" id="cuh" title="Deshacer el último ajuste">↶</button>
+            <button class="small" id="cfs" title="Pantalla completa">⛶</button>
+            <span id="cstat" class="tiny"></span>
+          </div>
+          <div class="calib"><img id="cimg" alt="fotograma"><canvas id="ccv"></canvas></div>
+        </div>
+        <p class="tiny muted" id="chelp"></p>
       </div>
-      <div><div class="card" id="cauto"></div>
-        <div class="card"><h3>Plano <span class="tiny muted" id="cman"></span></h3><div id="cpitch"></div>
-          <div id="cplist" class="tiny" style="margin-top:10px"></div>
-          <div class="row" style="margin-top:10px"><button class="primary" id="csave">Guardar este fotograma</button><button id="cundo">Deshacer punto</button><button id="cclr">Vaciar</button></div>
-          <p id="cres" class="tiny"></p></div>
+      <div class="grid g2" style="margin-top:12px">
         <div class="card"><h2>2. Lanza el análisis</h2>
           <label>Tipo de cámara</label><select id="ccam"><option value="fixed">Fija (ve todo el campo)</option><option value="moving">Gira desde la grada / sigue el juego</option></select>
           <div class="grid g2"><div><label>Largo (m)</label><input id="cL" type="number" value="${L}"></div><div><label>Ancho (m)</label><input id="cW" type="number" value="${W}"></div></div>
           <div class="grid g2"><div><label>Desde (min, opcional)</label><input id="cs" type="number" min="0" step="0.5"></div><div><label>Hasta (min)</label><input id="ce" type="number" min="0" step="0.5"></div></div>
-          <p class="tiny muted">Con fotogramas calibrados se usan ellos; si no hay ninguno, la detección automática.</p>
-          <button class="primary" id="cgo">Analizar partido</button></div></div></div>`;
+          <button class="primary" id="cgo" style="margin-top:10px">Analizar partido</button></div>
+        <div class="card" id="cauto"></div></div></div>
+      <div class="sidecol">
+        <div class="card"><h3>Plano</h3><div id="cpitch"></div>
+          <div id="cplist" class="tiny" style="margin-top:8px"></div>
+          <div class="row" style="margin-top:10px"><button class="primary" id="csave">Guardar este fotograma</button><button class="small" id="cundo">Deshacer punto</button><button class="small" id="cclr">Vaciar</button></div>
+          <div id="cres" class="tiny"></div></div>
+        <div class="card" id="ccamcard"></div></div></div>`;
     $("#ccam").value = cfg.vision.camera_mode;
-    const img = $("#cimg");
-    const pm = await this.api("/api/pitchmodel");
-    c.auto = pm.available;
-    $("#cauto").innerHTML = pm.available
-      ? `<h3>Detección automática (referencia)</h3><p class="tiny" id="cautos">—</p><button class="small" id="cauton">Probar en este fotograma</button>
-         <p class="tiny muted">En cámaras bajas puede equivocarse. Si las líneas no encajan, calibra a mano.</p>`
-      : `<h3>Detección automática: no activada</h3><p class="tiny muted">Calibra a mano los fotogramas.</p>`;
+    const img = $("#cimg"), cv = $("#ccv");
+    this.api("/api/pitchmodel").then(pm => {
+      $("#cauto").innerHTML = pm.available
+        ? `<h3>Detección automática (referencia)</h3><p class="tiny" id="cautos">—</p><button class="small" id="cauton">Probar en este fotograma</button>
+           <p class="tiny muted">En cámaras bajas puede equivocarse. Si las líneas no encajan, usa el ajuste a mano.</p>`
+        : `<h3>Detección automática</h3><p class="tiny muted">No activada: calibra a mano 1–3 fotogramas y la app propone el resto.</p>`;
+      if ($("#cauton")) $("#cauton").onclick = async () => {
+        $("#cautos").textContent = "Buscando…";
+        try {
+          const r = await this.api(`/api/matches/${m.id}/autocalib?t=${c.t}`);
+          if (r.ok) { c.lines = r.lines; $("#cautos").innerHTML = `Reconoce <b>${r.points}</b> puntos (líneas verdes). Compruébalo a ojo.`; }
+          else $("#cautos").textContent = "⚠ " + r.message;
+          this.drawCalib();
+        } catch (e) { $("#cautos").textContent = e.message; }
+      };
+    });
     const cur = () => c.kfs.find(k => Math.abs(k.t - c.t) < 0.5);
     const pts = () => (cur() ? cur().points : (c.tmp && c.tmp.t === c.t ? c.tmp.points : []));
     const setPts = p => { if (cur()) { cur().points = p; cur().dirty = true; } else c.tmp = { t: c.t, points: p }; };
     this._calibPts = pts;
+    const stat = (t) => { $("#cstat").innerHTML = t || ""; };
+    const help = () => {
+      $("#chelp").innerHTML = c.adjust
+        ? "<b>Ajuste a mano:</b> arrastra un <b>punto</b> (círculo) o cualquier <b>línea</b> hasta su sitio en el césped; lo que sueltas queda fijado (amarillo) y lo demás se adapta. Arrastra fuera de las líneas para <b>mover todo</b>; rueda del ratón = <b>acercar/alejar</b>. ⟲ ⟳ giran y «Persp.» cambia la inclinación. Cuando encaje: «Guardar este fotograma»."
+        : "Toca un punto o una línea en el plano de la derecha y luego haz clic en ese sitio de la imagen (verás una lupa). Mínimo 4 puntos, o pulsa «✋ Ajustar a mano» y arrastra las líneas verdes. Con 1–3 fotogramas guardados, la app <b>propone sola</b> el mapeo de cualquier otro momento.";
+    };
+    const drawCam = () => {
+      const k = c.camera;
+      $("#ccamcard").innerHTML = `<h3>📷 Cámara</h3>` + (!k ? `<p class="tiny muted">Al guardar un fotograma, la app calcula desde dónde graba la cámara (distancia y altura). Con eso entiende la perspectiva al girar.</p>`
+        : `<p>A <b>${k.dist_touchline_m} m</b> de la ${esc(k.side)}, a <b>${k.height_m} m</b> de altura, frente al metro <b>${k.along_m}</b> del campo.</p>` +
+          (k.plausible === false ? `<div class="warn">Esa posición no es realista: algún fotograma está mal. Revísalos con «✋ Ajustar a mano».</div>`
+            : k.consistent === false ? `<div class="warn">Los fotogramas no cuadran del todo entre sí (desvío en px: ${(k.px_error_per_kf || []).join(", ")}). Revisa el que más se desvía.</div>`
+            : `<p class="tiny muted">Si esto se parece a la realidad, la perspectiva está bien entendida y se aplica a todo el partido.</p>`));
+    };
     const drawKfs = () => {
-      $("#ckfs").innerHTML = c.kfs.length ? "Calibrados: " + c.kfs.map(k => `<button class="small ${Math.abs(k.t - c.t) < 0.5 ? "on" : ""}" data-t="${k.t}">${mmss(k.t)} · ${k.points.length} pts${k.error != null ? " · " + k.error + " m" : ""}</button><button class="small danger" data-del="${k.t}" title="Quitar">✕</button>`).join("")
-        : '<span class="tiny muted">Aún no hay fotogramas calibrados.</span>';
+      $("#ckfs").innerHTML = c.kfs.length ? c.kfs.map(k => `<button class="small ${Math.abs(k.t - c.t) < 0.5 ? "on" : ""}" data-t="${k.t}">${mmss(k.t)}${k.manual ? " ✋" : ""}${k.error != null ? " · " + k.error + " m" : ""}</button><button class="small danger" data-del="${k.t}" title="Quitar">✕</button>`).join("")
+        : '<span class="tiny muted">Aún no hay fotogramas guardados.</span>';
       $("#ckfs").querySelectorAll("[data-t]").forEach(b => b.onclick = () => { c.t = +b.dataset.t; $("#ct").value = c.t; $("#ctl").textContent = mmss(c.t); load(); });
       $("#ckfs").querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
         await this.api(`/api/matches/${m.id}/calibration/delete`, { method: "POST", json: { t: +b.dataset.del } });
-        c.kfs = c.kfs.filter(k => Math.abs(k.t - +b.dataset.del) > 0.5); c.lines = null; drawKfs(); this.drawCalibSide(); this.drawCalib();
+        c.kfs = c.kfs.filter(k => Math.abs(k.t - +b.dataset.del) > 0.5); c.lines = null; c.G = null;
+        const mm = await this.api(`/api/matches/${m.id}`); c.camera = mm.calibration && mm.calibration.camera; drawCam();
+        drawKfs(); this.drawCalibSide(); this.drawCalib();
       });
     };
     this._drawKfs = drawKfs;
-    const load = () => { c.lines = null; c.sel = null; img.src = `/api/matches/${m.id}/frame?t=${c.t}&tt=${this.token}`; drawKfs(); this.drawCalibSide(); $("#cres").textContent = ""; };
+    const propose = async (auto) => {
+      if (!c.kfs.some(k => k.H)) { if (!auto) this.toast("Guarda primero un fotograma calibrado"); return; }
+      const t0 = c.t; stat("⏳ Calculando la perspectiva de este momento…");
+      try {
+        const r = await this.api(`/api/matches/${m.id}/propose?t=${t0}`);
+        if (c.t !== t0) return;
+        this.setH(r.H, "propuesta"); c.dirtyH = true;
+        stat(`🎯 Mapeo propuesto (${esc(r.how)}). Si encaja, «Guardar»; si no, «✋ Ajustar a mano».`);
+      } catch (e) { if (c.t === t0) stat("⚠ " + esc(e.message)); }
+    };
+    const load = () => {
+      c.lines = null; c.sel = null; c.pins = []; c.undo = []; c.dirtyH = false;
+      const k = cur(); c.G = k && k.H ? inv3(k.H) : null; c.Hsrc = k && k.H ? "guardado" : null;
+      img.src = `/api/matches/${m.id}/frame?t=${c.t}&tt=${this.token}`; drawKfs(); this.drawCalibSide(); $("#cres").textContent = ""; stat("");
+      if (!k && c.kfs.some(x => x.H)) propose(true);
+    };
     img.onerror = () => { $("#cres").textContent = "⚠ No se pudo leer ese fotograma. Prueba otro momento."; };
     img.onload = () => this.drawCalib();
     $("#ct").oninput = e => { c.t = +e.target.value; $("#ctl").textContent = mmss(c.t); };
     $("#ct").onchange = load;
     $("#cm5").onclick = () => { c.t = Math.max(0, c.t - 5); $("#ct").value = c.t; $("#ctl").textContent = mmss(c.t); load(); };
     $("#cp5").onclick = () => { c.t = Math.min(+$("#ct").max, c.t + 5); $("#ct").value = c.t; $("#ctl").textContent = mmss(c.t); load(); };
-    img.onclick = e => {
-      if (!c.sel) return this.toast("Primero elige un punto o una línea en el plano");
+    $("#cprop").onclick = () => propose(false);
+    $("#cadj").onclick = () => {
+      if (!c.G) return this.toast("Primero hace falta un mapeo: marca 4 puntos y guarda, o pulsa «🎯 Proponer mapeo»");
+      c.adjust = !c.adjust; $("#cadj").classList.toggle("on", c.adjust); c.sel = null; help(); this.drawCalibSide(); this.drawCalib();
+    };
+    const imgTf = (T) => { if (!c.G) return; c.undo.push({ G: c.G, pins: c.pins.map(p => ({ ...p })) }); c.G = mul3(T, c.G);
+      c.pins.forEach(p => { p.img = apply(T, p.img); }); c.dirtyH = true; c.Hsrc = "ajustado"; this.drawCalib(); };
+    const ctr = () => [img.naturalWidth / 2, img.naturalHeight / 2];
+    const about = (M, [x, y]) => mul3([[1, 0, x], [0, 1, y], [0, 0, 1]], mul3(M, [[1, 0, -x], [0, 1, -y], [0, 0, 1]]));
+    const rot = a => [[Math.cos(a), -Math.sin(a), 0], [Math.sin(a), Math.cos(a), 0], [0, 0, 1]];
+    $("#crl").onclick = () => imgTf(about(rot(-0.6 * Math.PI / 180), ctr()));
+    $("#crr").onclick = () => imgTf(about(rot(0.6 * Math.PI / 180), ctr()));
+    const tilt = k => { const [x, y] = ctr(); const T = about([[1, 0, 0], [0, 1, 0], [0, k, 1]], [x, y]);
+      // conserva la escala en el centro de la imagen
+      return T; };
+    $("#ctu").onclick = () => imgTf(tilt(-4e-5));
+    $("#ctd").onclick = () => imgTf(tilt(4e-5));
+    $("#cuh").onclick = () => { const u = c.undo.pop(); if (!u) return; c.G = u.G; c.pins = u.pins; c.dirtyH = true; this.drawCalib(); };
+    $("#cfs").onclick = () => { const b = $("#cbox"); if (document.fullscreenElement) document.exitFullscreen(); else if (b.requestFullscreen) b.requestFullscreen(); };
+    document.onfullscreenchange = () => setTimeout(() => this.drawCalib(), 60);
+    window.onresize = () => this.drawCalib();
+
+    // ---- ratón sobre la imagen: clic para marcar, arrastre para ajustar, lupa ----
+    const toImg = e => { const r = img.getBoundingClientRect(); return [(e.clientX - r.left) * img.naturalWidth / r.width, (e.clientY - r.top) * img.naturalHeight / r.height]; };
+    let drag = null;
+    cv.onmousedown = e => {
+      if (!c.adjust || !c.G) return;
+      e.preventDefault();
+      const p = toImg(e), hit = this.calibHit(p);
+      c.undo.push({ G: c.G, pins: c.pins.map(q => ({ ...q })) });
+      drag = hit ? { kind: "pt", hit, G0: c.G } : { kind: "pan", from: p, G0: c.G, pins0: c.pins.map(q => ({ ...q })) };
+    };
+    window.onmousemove = e => {
+      if (!$("#ccv")) return;
       const r = img.getBoundingClientRect();
-      const xy = [Math.round((e.clientX - r.left) * img.naturalWidth / r.width), Math.round((e.clientY - r.top) * img.naturalHeight / r.height)];
+      const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      const p = toImg(e);
+      if (drag) {
+        if (drag.kind === "pan") {
+          const T = [[1, 0, p[0] - drag.from[0]], [0, 1, p[1] - drag.from[1]], [0, 0, 1]];
+          c.G = mul3(T, drag.G0); c.pins = drag.pins0.map(q => ({ ...q, img: apply(T, q.img) }));
+        } else {
+          c.G = this.calibSolve(drag.G0, drag.hit, p);
+        }
+        c.dirtyH = true; c.Hsrc = "ajustado"; this.drawCalib(); return;
+      }
+      c.mouse = inside ? p : null;
+      cv.style.cursor = c.adjust ? (inside && this.calibHit(p) ? "grab" : "move") : "default";
+      this.drawCalib();
+    };
+    window.onmouseup = e => {
+      if (!drag) return;
+      if (drag.kind === "pt") {
+        const p = toImg(e), h = drag.hit;
+        c.pins = c.pins.filter(q => !(q.pitch[0] === h.pitch[0] && q.pitch[1] === h.pitch[1])).concat([{ ...h, img: p }]);
+      }
+      drag = null; this.drawCalib();
+    };
+    cv.onwheel = e => {
+      if (!c.adjust || !c.G) return;
+      e.preventDefault();
+      const f = e.deltaY < 0 ? 1.015 : 1 / 1.015;
+      imgTf(about([[f, 0, 0], [0, f, 0], [0, 0, 1]], toImg(e)));
+    };
+    cv.onclick = e => {
+      if (c.adjust) return;
+      if (!c.sel) return this.toast("Primero elige un punto o una línea en el plano (o pulsa «✋ Ajustar a mano»)");
+      const xy = toImg(e).map(Math.round);
       if (c.sel.startsWith("line:")) {  // línea: se pueden hacer varios clics seguidos
         setPts(pts().concat([{ line: c.sel.slice(5), img: xy }]));
       } else {
         setPts(pts().filter(p => p.landmark !== c.sel).concat([{ landmark: c.sel, img: xy }]));
         c.sel = null;
       }
-      c.lines = null; this.drawCalibSide(); this.drawCalib();
+      c.lines = null; c.dirtyH = false; this.drawCalibSide(); this.drawCalib();
     };
     $("#cundo").onclick = () => { setPts(pts().slice(0, -1)); c.lines = null; this.drawCalibSide(); this.drawCalib(); };
-    $("#cclr").onclick = () => { setPts([]); c.lines = null; this.drawCalibSide(); this.drawCalib(); };
+    $("#cclr").onclick = () => { setPts([]); c.pins = []; c.lines = null; this.drawCalibSide(); this.drawCalib(); };
     $("#csave").onclick = async () => {
-      if (pts().filter(p => p.landmark).length < 4) return this.toast("Marca al menos 4 puntos conocidos en este fotograma (además de las líneas)");
+      // puntos fijados al arrastrar → también cuentan como puntos/líneas marcados
+      const extra = (c.pins || []).filter(p => p.landmark || p.line).map(p => p.landmark ? { landmark: p.landmark, img: p.img.map(Math.round) } : { line: p.line, img: p.img.map(Math.round) });
+      const base = pts().filter(p => !(p.landmark && extra.some(x => x.landmark === p.landmark)));
+      const all = base.concat(extra);
+      const useH = c.dirtyH && c.G;
+      if (!useH && all.filter(p => p.landmark).length < 4) return this.toast("Marca al menos 4 puntos, o ajusta el mapeo a mano arrastrando las líneas");
+      $("#csave").disabled = true;
       try {
-        const r = await this.api(`/api/matches/${m.id}/calibration`, { method: "POST", json: { t: c.t, points: pts() } });
-        const p = pts();
-        c.kfs = c.kfs.filter(k => Math.abs(k.t - c.t) > 0.5).concat([{ t: c.t, points: p, error: r.error_m }]).sort((a, b) => a.t - b.t);
-        c.tmp = null; c.lines = r.lines; this.drawCalib(); drawKfs();
-        $("#cres").innerHTML = `Guardado. Error medio: <b>${r.error_m} m</b> · <span class="badge ${r.quality === "buena" ? "ok" : r.quality === "mala" ? "err" : "warn"}">${r.quality}</span>. Las líneas verdes deben caer sobre las blancas del campo.` +
-          (r.warning ? `<div class="warn" style="margin-top:8px">⚠ ${esc(r.warning)}</div>` : "") +
-          (r.dims_suggestion ? `<div class="warn" style="margin-top:8px">📏 Por las líneas, el campo parece medir <b>${r.dims_suggestion.L} × ${r.dims_suggestion.W} m</b> (ahora: ${L} × ${W}). <button class="small" id="cdims">Usar estas medidas</button></div>` : "") +
-          `<p class="muted">Ahora mueve la barra a otro momento en que la cámara mire a otra zona y calibra otro fotograma.</p>`;
+        const body = { t: c.t, points: all };
+        if (useH) body.H = inv3(c.G);
+        const r = await this.api(`/api/matches/${m.id}/calibration`, { method: "POST", json: body });
+        c.kfs = c.kfs.filter(k => Math.abs(k.t - c.t) > 0.5).concat([{ t: c.t, points: all, error: r.error_m, H: r.H, manual: !!useH }]).sort((a, b) => a.t - b.t);
+        c.tmp = null; c.lines = null; c.G = inv3(r.H); c.pins = []; c.dirtyH = false; c.Hsrc = "guardado";
+        c.camera = r.camera; drawCam(); this.drawCalib(); drawKfs(); this.drawCalibSide(); stat("");
+        $("#cres").innerHTML = `<p>✅ Guardado${r.error_m != null ? `. Error medio con tus puntos: <b>${r.error_m} m</b>` : ""} · <span class="badge ${r.quality === "buena" || r.quality === "ajustada a mano" ? "ok" : r.quality === "mala" ? "err" : "warn"}">${r.quality}</span></p>` +
+          (r.warning ? `<div class="warn">⚠ ${esc(r.warning)}</div>` : "") +
+          (r.dims_suggestion ? `<div class="warn">📏 Por las líneas, el campo parece medir <b>${r.dims_suggestion.L} × ${r.dims_suggestion.W} m</b> (ahora: ${L} × ${W}). <button class="small" id="cdims">Usar estas medidas</button></div>` : "") +
+          `<p class="muted">Ahora mueve la barra a un momento en que la cámara mire a otra zona: la app propondrá el mapeo y solo tendrás que retocarlo.</p>`;
         if (r.dims_suggestion) $("#cdims").onclick = async () => {
           await this.api(`/api/matches/${m.id}/pitchdims`, { method: "POST", json: r.dims_suggestion });
           this.toast("Medidas actualizadas y fotogramas recalculados");
-          this.calib.mid = null; this.openMatch(m.id, "calibrar");
+          this.calib.mid = null; this.match = await this.api(`/api/matches/${m.id}`); this.openMatch(m.id, "calibrar");
         };
       } catch (e) { this.toast(e.message); }
-    };
-    if ($("#cauton")) $("#cauton").onclick = async () => {
-      $("#cautos").textContent = "Buscando…";
-      try {
-        const r = await this.api(`/api/matches/${m.id}/autocalib?t=${c.t}`);
-        if (r.ok) { c.lines = r.lines; $("#cautos").innerHTML = `Reconoce <b>${r.points}</b> puntos (líneas verdes). Compruébalo a ojo.`; }
-        else $("#cautos").textContent = "⚠ " + r.message;
-        this.drawCalib();
-      } catch (e) { $("#cautos").textContent = e.message; }
+      $("#csave").disabled = false;
     };
     $("#cgo").onclick = async () => {
       const mins = v => v === "" ? null : +v * 60;
@@ -334,7 +454,37 @@ const App = {
         this.toast("Análisis en cola"); this.openMatch(m.id);
       } catch (e) { this.toast(e.message); }
     };
-    load();
+    this._calibHelp = help; help(); drawCam(); load();
+  },
+  setH(H, src) { const c = this.calib; c.undo = c.undo || []; if (c.G) c.undo.push({ G: c.G, pins: (c.pins || []).map(p => ({ ...p })) }); c.G = inv3(H); c.Hsrc = src; this.drawCalib(); },
+  /* elementos arrastrables del mapeo: puntos conocidos visibles y cualquier punto de una línea */
+  calibHit(p) {
+    const c = this.calib, img = $("#cimg"); if (!c.G || !img) return null;
+    const k = img.clientWidth / img.naturalWidth, tol = 11 / k;
+    let best = null, bd = tol;
+    for (const [name, xy] of Object.entries(this.landmarks)) {
+      const q = projPt(c.G, xy); if (!q) continue;
+      const d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d < bd) { bd = d; best = { landmark: name, pitch: xy }; }
+    }
+    if (best) return best;
+    bd = tol * 0.8;
+    for (const ln of this.plines) for (const xy of ln.dense) {
+      const q = projPt(c.G, xy); if (!q) continue;
+      const d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d < bd) { bd = d; best = { line: ln.name, pitch: xy }; }
+    }
+    return best;
+  },
+  /* nuevo mapeo: el punto arrastrado va al ratón, los fijados se quedan y el resto se mueve lo mínimo */
+  calibSolve(G0, hit, p) {
+    const c = this.calib, img = $("#cimg"), Wd = img.naturalWidth, Hd = img.naturalHeight;
+    const L = this.match.config.pitch.length, W = this.match.config.pitch.width;
+    const corr = [];
+    for (let x = 0; x <= L + 0.01; x += L / 10) for (let y = 0; y <= W + 0.01; y += W / 6) {
+      const q = projPt(G0, [x, y]); if (q && q[0] > -0.2 * Wd && q[0] < 1.2 * Wd && q[1] > -0.2 * Hd && q[1] < 1.2 * Hd) corr.push([[x, y], q, 0.6]);
+    }
+    for (const pin of c.pins || []) if (!(pin.pitch[0] === hit.pitch[0] && pin.pitch[1] === hit.pitch[1])) corr.push([pin.pitch, pin.img, 25]);
+    corr.push([hit.pitch, p, 60]);
+    return dltWeighted(corr, Wd, Hd) || G0;
   },
   lmLabel(k) {
     const side = k.startsWith("left_") ? " (izq.)" : k.startsWith("right_") ? " (der.)" : "";
@@ -357,47 +507,61 @@ const App = {
     const done = new Set(pts.filter(p => p.landmark).map(p => p.landmark));
     const usedLines = {};
     pts.filter(p => p.line).forEach(p => usedLines[p.line] = (usedLines[p.line] || 0) + 1);
-    const cy = W / 2, pa = 20.16, ga = 9.16;
-    const G = {
-      touch_top: `M0 0 L${L} 0`, touch_bottom: `M0 ${W} L${L} ${W}`, halfway: `M${L / 2} 0 L${L / 2} ${W}`,
-      goal_left: `M0 0 L0 ${W}`, goal_right: `M${L} 0 L${L} ${W}`,
-      box_left_front: `M16.5 ${cy - pa} L16.5 ${cy + pa}`, box_right_front: `M${L - 16.5} ${cy - pa} L${L - 16.5} ${cy + pa}`,
-      box_left_top: `M0 ${cy - pa} L16.5 ${cy - pa}`, box_left_bottom: `M0 ${cy + pa} L16.5 ${cy + pa}`,
-      box_right_top: `M${L - 16.5} ${cy - pa} L${L} ${cy - pa}`, box_right_bottom: `M${L - 16.5} ${cy + pa} L${L} ${cy + pa}`,
-      six_left_front: `M5.5 ${cy - ga} L5.5 ${cy + ga}`, six_right_front: `M${L - 5.5} ${cy - ga} L${L - 5.5} ${cy + ga}`,
-      circle: `M${L / 2 - 9.15} ${cy} a9.15 9.15 0 1 0 18.3 0 a9.15 9.15 0 1 0 -18.3 0`,
-      arc_left: `M16.5 ${cy - 7.31} A9.15 9.15 0 0 1 16.5 ${cy + 7.31}`, arc_right: `M${L - 16.5} ${cy - 7.31} A9.15 9.15 0 0 0 ${L - 16.5} ${cy + 7.31}`,
-    };
-    const lines = Object.entries(G).map(([k, d]) => {
-      const on = c.sel === "line:" + k, used = usedLines[k];
+    const lines = this.plines.filter(l => l.name).map(l => {
+      const k = l.name, on = c.sel === "line:" + k, used = usedLines[k];
+      const d = "M" + l.pts.map(([x, y]) => `${x.toFixed(2)} ${y.toFixed(2)}`).join(" L");
       return `<path d="${d}" fill="none" stroke="${on ? "#c6f24e" : used ? "#4fd18b" : "transparent"}" stroke-width="${on || used ? 0.9 : 2.6}" style="cursor:pointer;pointer-events:stroke" data-l="${k}"><title>${this.lineNames[k] || k}</title></path>`;
     }).join("");
     const dots = Object.entries(this.landmarks).map(([k, [x, y]]) =>
       `<circle cx="${x}" cy="${y}" r="${c.sel === k ? 2.2 : 1.4}" fill="${c.sel === k ? "#c6f24e" : done.has(k) ? "#4fd18b" : "#fff"}" stroke="#000" stroke-width=".3" style="cursor:pointer" data-k="${k}"><title>${this.lmLabel(k)}</title></circle>`).join("");
     $("#cpitch").innerHTML = pitchSVG(L, W, lines + dots);
-    $("#cpitch").querySelectorAll("[data-k]").forEach(n => n.onclick = () => { c.sel = n.dataset.k; this.drawCalibSide(); });
-    $("#cpitch").querySelectorAll("[data-l]").forEach(n => n.onclick = () => { c.sel = "line:" + n.dataset.l; this.drawCalibSide(); });
+    const pick = v => { c.sel = v; if (c.adjust) { c.adjust = false; $("#cadj").classList.remove("on"); if (this._calibHelp) this._calibHelp(); } this.drawCalibSide(); this.drawCalib(); };
+    $("#cpitch").querySelectorAll("[data-k]").forEach(n => n.onclick = () => pick(n.dataset.k));
+    $("#cpitch").querySelectorAll("[data-l]").forEach(n => n.onclick = () => pick("line:" + n.dataset.l));
     const selTxt = !c.sel ? "<p class='muted'>Toca un punto blanco o una línea del plano (pasa el ratón para ver el nombre).</p>"
       : c.sel.startsWith("line:") ? `<p>Haz 2–4 clics en la imagen sobre <b>${this.lineNames[c.sel.slice(5)]}</b> (en cualquier parte de la línea). Cuando acabes, elige otra cosa.</p>`
       : `<p>Ahora haz clic en <b>${this.lmLabel(c.sel)}</b> en la imagen.</p>`;
     const nl = Object.values(usedLines).reduce((a, b) => a + b, 0);
-    $("#cplist").innerHTML = selTxt + `Este fotograma (${mmss(c.t)}): ${done.size} puntos · ${nl} clics en líneas ` +
+    $("#cplist").innerHTML = selTxt + `${mmss(c.t)}: ${done.size} puntos · ${nl} clics en líneas ` +
       [...done].map(k => `<span class="badge">${this.lmLabel(k)}</span>`).join(" ") + " " +
       Object.entries(usedLines).map(([k, n]) => `<span class="badge ok">${this.lineNames[k]} ×${n}</span>`).join(" ");
   },
   drawCalib() {
     const img = $("#cimg"), cv = $("#ccv"); if (!img || !img.naturalWidth) return;
+    const c = this.calib;
     cv.width = img.clientWidth; cv.height = img.clientHeight;
     const k = img.clientWidth / img.naturalWidth, g = cv.getContext("2d");
     g.clearRect(0, 0, cv.width, cv.height);
-    if (this.calib.lines) {
+    const strokePoly = pl => { g.beginPath(); pl.forEach(([x, y], i) => i ? g.lineTo(x * k, y * k) : g.moveTo(x * k, y * k)); g.stroke(); };
+    if (c.G) {
+      g.strokeStyle = c.Hsrc === "propuesta" ? "rgba(90,200,255,.95)" : "rgba(80,255,140,.95)"; g.lineWidth = c.adjust ? 2.2 : 2;
+      for (const ln of this.plines) for (const seg of projPolyline(c.G, ln.dense)) strokePoly(seg);
+      if (c.adjust) {
+        for (const [name, xy] of Object.entries(this.landmarks)) {
+          const q = projPt(c.G, xy); if (!q || q[0] < 0 || q[1] < 0 || q[0] > img.naturalWidth || q[1] > img.naturalHeight) continue;
+          g.strokeStyle = "#fff"; g.lineWidth = 1.5; g.beginPath(); g.arc(q[0] * k, q[1] * k, 6, 0, 7); g.stroke();
+        }
+        for (const pin of c.pins || []) { g.fillStyle = "#ffd84a"; g.beginPath(); g.arc(pin.img[0] * k, pin.img[1] * k, 6, 0, 7); g.fill(); }
+      }
+    } else if (c.lines) {
       g.strokeStyle = "rgba(80,255,140,.9)"; g.lineWidth = 2;
-      for (const ln of this.calib.lines) { g.beginPath(); ln.forEach(([x, y], i) => i ? g.lineTo(x * k, y * k) : g.moveTo(x * k, y * k)); g.stroke(); }
+      for (const ln of c.lines) strokePoly(ln);
     }
     g.font = "12px sans-serif";
     for (const p of (this._calibPts ? this._calibPts() : [])) {
-      g.fillStyle = "#c6f24e"; g.beginPath(); g.arc(p.img[0] * k, p.img[1] * k, 5, 0, 7); g.fill();
-      g.fillStyle = "#fff"; g.fillText(p.landmark ? this.lmLabel(p.landmark) : "· " + (this.lineNames[p.line] || p.line), p.img[0] * k + 7, p.img[1] * k - 6);
+      g.fillStyle = "#c6f24e"; g.beginPath(); g.arc(p.img[0] * k, p.img[1] * k, 4.5, 0, 7); g.fill();
+      if (!c.adjust) { g.fillStyle = "#fff"; g.fillText(p.landmark ? this.lmLabel(p.landmark) : "· " + (this.lineNames[p.line] || p.line), p.img[0] * k + 7, p.img[1] * k - 6); }
+    }
+    // lupa para marcar con precisión
+    if (c.mouse && c.sel && !c.adjust) {
+      const [x, y] = c.mouse, R = 70, Z = 3, cx = x * k, cy = y * k;
+      const ox = cx + R + 18 > cv.width ? cx - R - 18 : cx + R + 18, oy = cy - R - 18 < 0 ? cy + R + 18 : cy - R - 18;
+      g.save(); g.beginPath(); g.arc(ox, oy, R, 0, 7); g.clip();
+      const sw = 2 * R / (Z * k);
+      g.drawImage(img, x - sw / 2, y - sw / 2, sw, sw, ox - R, oy - R, 2 * R, 2 * R);
+      g.restore();
+      g.strokeStyle = "#c6f24e"; g.lineWidth = 2; g.beginPath(); g.arc(ox, oy, R, 0, 7); g.stroke();
+      g.fillStyle = "#ff3d6e"; g.beginPath(); g.arc(ox, oy, 2.5, 0, 7); g.fill();
     }
   },
 
@@ -553,6 +717,33 @@ const App = {
   },
 
   /* ---------------- debilidades ---------------- */
+  tabInforme(el) {
+    const r = this.result, rep = r.report;
+    if (!rep) { el.innerHTML = '<p class="muted">Vuelve a abrir el partido para generar el informe.</p>'; return; }
+    const order = r.my_team === 1 ? [1, 0] : [0, 1];
+    const SEC = [["ataque", "⚽ Con balón"], ["defensa", "🛡 Sin balón"], ["transiciones", "⚡ Transiciones"], ["abp", "🚩 Balón parado"]];
+    const items = [];
+    const bullet = (b, cls) => { const i = items.push(b) - 1;
+      return `<li class="${cls}">${esc(b.text)}${b.clips.length ? ` <button class="small" data-rp="${i}">▶ ${b.clips.length}</button>` : ""}</li>`; };
+    el.innerHTML = `${rep.caveats.map(c => `<div class="warn">⚠ ${esc(c)}</div>`).join("")}
+      <div class="grid g-side"><div>
+      <div class="card"><h3>Comparativa</h3><table><tr><th></th>${order.map(k => `<th><span class="sw" style="background:${this.teamColor(k)}"></span>${esc(this.teamName(k))}</th>`).join("")}</tr>
+        ${rep.teams[0].kpis.map((row, i) => `<tr><td class="muted">${esc(row[0])}</td>${order.map(k => `<td><b>${esc(String(rep.teams[k].kpis[i][1]))}</b></td>`).join("")}</tr>`).join("")}</table></div>
+      ${order.map(k => { const t = rep.teams[k];
+        return `<div class="card rep"><h2><span class="sw" style="background:${this.teamColor(k)}"></span>${esc(this.teamName(k))}${r.my_team === k ? " (mi equipo)" : r.my_team != null ? " (rival)" : ""}
+          <span class="badge ok">${t.n_good} bien</span> <span class="badge err">${t.n_bad} a mejorar</span></h2>
+          ${SEC.map(([key, label]) => { const s = t.sections[key];
+            if (!s.facts.length && !s.good.length && !s.bad.length) return "";
+            return `<h3>${label}</h3>${s.facts.map(f => `<p class="tiny muted" style="margin:3px 0">${esc(f)}</p>`).join("")}
+              <ul>${s.good.map(b => bullet(b, "g")).join("")}${s.bad.map(b => bullet(b, "b")).join("")}</ul>`; }).join("")}</div>`; }).join("")}
+      </div><div style="position:sticky;top:70px;align-self:start">${this.videoHTML()}
+        <p class="tiny muted">Cada conclusión sale de los datos del partido con umbrales fijos y lleva sus jugadas (▶). Revísalas antes de llevarlas al vestuario.</p>
+        <button class="small" onclick="window.print()">🖨 Imprimir / PDF</button></div></div>`;
+    el.querySelectorAll("[data-rp]").forEach(b => b.onclick = async () => {
+      const clips = items[+b.dataset.rp].clips.map(id => this.clipOf(id)).filter(Boolean);
+      for (const c of clips) { this.play(c.start, c.end); await new Promise(res => setTimeout(res, (c.end - c.start) * 1000 + 400)); if (this.tab !== "informe") break; }
+    });
+  },
   tabDebilidades(el) {
     const r = this.result;
     const order = r.my_team === 1 ? [1, 0] : [0, 1];
@@ -699,3 +890,71 @@ function phaseBars(ph, name, color) {
 
 window.App = App;
 App.init();
+
+/* ---------- geometría del mapeo (homografías 3×3) ---------- */
+function mul3(a, b) { const r = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) for (let k = 0; k < 3; k++) r[i][j] += a[i][k] * b[k][j]; return r; }
+function inv3(m) {
+  const [a, b, c] = m[0], [d, e, f] = m[1], [g, h, i] = m[2];
+  const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g, det = a * A + b * B + c * C;
+  return [[A / det, -(b * i - c * h) / det, (b * f - c * e) / det], [B / det, (a * i - c * g) / det, -(a * f - c * d) / det], [C / det, -(a * h - b * g) / det, (a * e - b * d) / det]];
+}
+function apply(M, [x, y]) { const w = M[2][0] * x + M[2][1] * y + M[2][2]; return [(M[0][0] * x + M[0][1] * y + M[0][2]) / w, (M[1][0] * x + M[1][1] * y + M[1][2]) / w]; }
+/* campo→imagen; null si el punto queda detrás de la cámara */
+function projPt(G, [x, y]) {
+  const w = G[2][0] * x + G[2][1] * y + G[2][2];
+  const sgn = Math.sign(G[2][0] * 52 + G[2][1] * 34 + G[2][2]) || 1;
+  if (w * sgn <= 1e-9) return null;
+  return [(G[0][0] * x + G[0][1] * y + G[0][2]) / w, (G[1][0] * x + G[1][1] * y + G[1][2]) / w];
+}
+function projPolyline(G, pts) {
+  const out = []; let seg = [];
+  for (const p of pts) { const q = projPt(G, p); if (q && Math.abs(q[0]) < 1e5 && Math.abs(q[1]) < 1e5) seg.push(q); else { if (seg.length > 1) out.push(seg); seg = []; } }
+  if (seg.length > 1) out.push(seg);
+  return out;
+}
+/* homografía campo→imagen por mínimos cuadrados ponderados (DLT normalizado) */
+function dltWeighted(corr, Wd, Hd) {
+  const sp = 1 / 50, si = 2 / Math.max(Wd, Hd);
+  const A = Array.from({ length: 8 }, () => new Array(9).fill(0));
+  const add = (row, rhs, w) => { for (let i = 0; i < 8; i++) { if (!row[i]) continue; for (let j = 0; j < 8; j++) A[i][j] += w * row[i] * row[j]; A[i][8] += w * row[i] * rhs; } };
+  for (const [[X0, Y0], [u0, v0], w] of corr) {
+    const X = X0 * sp, Y = Y0 * sp, u = (u0 - Wd / 2) * si, v = (v0 - Hd / 2) * si;
+    add([X, Y, 1, 0, 0, 0, -u * X, -u * Y], u, w);
+    add([0, 0, 0, X, Y, 1, -v * X, -v * Y], v, w);
+  }
+  for (let i = 0; i < 8; i++) A[i][i] += 1e-9;
+  for (let i = 0; i < 8; i++) {  // Gauss con pivote parcial
+    let p = i; for (let r = i + 1; r < 8; r++) if (Math.abs(A[r][i]) > Math.abs(A[p][i])) p = r;
+    [A[i], A[p]] = [A[p], A[i]]; if (Math.abs(A[i][i]) < 1e-14) return null;
+    for (let r = 0; r < 8; r++) if (r !== i) { const f = A[r][i] / A[i][i]; for (let j = i; j < 9; j++) A[r][j] -= f * A[i][j]; }
+  }
+  const h = A.map((r, i) => r[8] / r[i]);
+  const Gn = [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], 1]];
+  const Ti = [[1 / si, 0, Wd / 2], [0, 1 / si, Hd / 2], [0, 0, 1]], Tp = [[sp, 0, 0], [0, sp, 0], [0, 0, 1]];
+  const G = mul3(Ti, mul3(Gn, Tp));
+  return G.flat().every(Number.isFinite) ? G : null;
+}
+/* líneas del campo (metros) con su nombre para el plano y el mapeo */
+function pitchLines(L, W) {
+  const cy = W / 2, pa = 20.16, ga = 9.16, R = 9.15, ps = 11, ad = Math.acos(5.5 / R);
+  const seg = (name, a, b) => ({ name, pts: [a, b] });
+  const arc = (name, cx, c0, a0, a1, n = 40) => ({ name, pts: Array.from({ length: n + 1 }, (_, i) => { const a = a0 + (a1 - a0) * i / n; return [cx + R * Math.cos(a), c0 + R * Math.sin(a)]; }) });
+  const ls = [
+    seg("touch_top", [0, 0], [L, 0]), seg("touch_bottom", [0, W], [L, W]), seg("halfway", [L / 2, 0], [L / 2, W]),
+    seg("goal_left", [0, 0], [0, W]), seg("goal_right", [L, 0], [L, W]),
+    seg("box_left_front", [16.5, cy - pa], [16.5, cy + pa]), seg("box_right_front", [L - 16.5, cy - pa], [L - 16.5, cy + pa]),
+    seg("box_left_top", [0, cy - pa], [16.5, cy - pa]), seg("box_left_bottom", [0, cy + pa], [16.5, cy + pa]),
+    seg("box_right_top", [L - 16.5, cy - pa], [L, cy - pa]), seg("box_right_bottom", [L - 16.5, cy + pa], [L, cy + pa]),
+    seg("six_left_front", [5.5, cy - ga], [5.5, cy + ga]), seg("six_right_front", [L - 5.5, cy - ga], [L - 5.5, cy + ga]),
+    seg(null, [0, cy - ga], [5.5, cy - ga]), seg(null, [0, cy + ga], [5.5, cy + ga]),
+    seg(null, [L - 5.5, cy - ga], [L, cy - ga]), seg(null, [L - 5.5, cy + ga], [L, cy + ga]),
+    arc("circle", L / 2, cy, 0, 2 * Math.PI, 72),
+    arc("arc_left", ps, cy, -ad, ad, 24), arc("arc_right", L - ps, cy, Math.PI - ad, Math.PI + ad, 24),
+  ];
+  for (const l of ls) {  // densificar para recortar bien lo que queda detrás de la cámara
+    const d = [];
+    for (let i = 0; i < l.pts.length - 1; i++) { const [a, b] = [l.pts[i], l.pts[i + 1]]; const n = l.pts.length > 2 ? 1 : 30; for (let j = 0; j < n; j++) d.push([a[0] + (b[0] - a[0]) * j / n, a[1] + (b[1] - a[1]) * j / n]); }
+    d.push(l.pts[l.pts.length - 1]); l.dense = d;
+  }
+  return ls;
+}

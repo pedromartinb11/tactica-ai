@@ -204,7 +204,8 @@ class PitchMapper:
     """Devuelve, para cada fotograma, la homografía imagen→campo y de dónde ha salido."""
 
     def __init__(self, L: float, W: float, keypoint_model=None, anchor: tuple | None = None,
-                 use_motion: bool = True, kp_every: int = 1, blend: float = 0.65, anchors: list | None = None):
+                 use_motion: bool = True, kp_every: int = 1, blend: float = 0.65, anchors: list | None = None,
+                 camera=None):
         self.L, self.W = L, W
         self.layout = layout32(L, W)
         self.kp = keypoint_model
@@ -217,6 +218,9 @@ class PitchMapper:
         self.n = 0
         self.stats = {"keypoints": 0, "motion": 0, "fused": 0, "anchor": 0, "hold": 0, "none": 0}
         self.kp_errors = []
+        # cámara fija en la grada: toda H debe ser un giro/zoom de la misma cámara (evita deformaciones)
+        self.camera = camera
+        self.stats["snapped"] = 0
         refs = list(anchors or []) + ([anchor] if anchor is not None else [])
         if refs and not self.motion:
             self.motion = _Motion()
@@ -295,12 +299,17 @@ class PitchMapper:
             self.stats["none"] += 1
             return None, "none"
         H = H / H[2, 2]
+        if self.camera is not None and src in ("motion", "fused"):
+            sx = self._w / self.camera.w
+            if abs(sx - 1) < 0.02 or abs(self._h / self.camera.h - sx) < 0.02:
+                H = self.camera.snap(H, sx)
+                self.stats["snapped"] += 1
         self.H = H
         self.stats[src] += 1
         return H, src
 
     def summary(self) -> dict:
-        n = max(1, sum(self.stats.values()))
+        n = max(1, sum(v for k, v in self.stats.items() if k != "snapped"))
         out = {k: round(v / n, 3) for k, v in self.stats.items()}
         out["kp_error_m"] = round(float(np.median(self.kp_errors)), 2) if self.kp_errors else None
         return out

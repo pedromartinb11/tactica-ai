@@ -14,6 +14,7 @@ from .events import detect_events
 from .insights import generate
 from .phases import frame_phases, possession_chains, segment_outcome, segments
 from .prepare import prepare
+from .report import build as build_report
 from .stats import heatmaps, norm_event, team_stats, zone_maps
 
 
@@ -119,11 +120,13 @@ def summarize(base: dict, events: list[dict], names: list[str] | None = None) ->
     for e in ev:
         pad = (8, 3) if e["type"] == "shot" else (5, 3)
         e["clip"] = [round(max(0.0, e["t"] - pad[0]), 2), round(e["t"] + pad[1], 2)]
+    insights = generate(ev, stats, phase_sum, segs, tc, L, W, names)
+    report = build_report(names, stats, phase_sum, segs, ev, L, W, base.get("quality"))
     return {
         "teams": [{"name": names[k], "color": (base.get("team_colors") or [[200, 50, 50], [50, 80, 200]])[k]}
                   for k in (0, 1)],
         "stats": stats, "phases": phase_sum, "segments": segs, "events": ev,
-        "zones": zone_maps(ev, tc, L, W), "insights": generate(ev, stats, phase_sum, segs, tc, L, W, names),
+        "zones": zone_maps(ev, tc, L, W), "insights": insights, "report": report,
         "possession_per_minute": base["possession_per_minute"], "heatmaps": base["heatmaps"],
         "quality": base["quality"], "warnings": base["warnings"], "meta": base["meta"],
     }

@@ -129,3 +129,21 @@ def fit(items: list[dict], L0: float, W0: float, estimate_dims: bool = True) -> 
     return {"H": H, "L": round(float(L), 1), "W": round(float(W), 1), "error_m": round(err, 2),
             "point_errors": pe.round(2).tolist(), "line_errors": np.asarray(le).round(2).tolist(),
             "spread": round(spread, 3)}
+
+
+def evaluate(H: np.ndarray, items: list[dict], L: float, W: float) -> dict:
+    """Error (m) de una homografía dada (p. ej. ajustada a mano) respecto a los puntos y clics marcados."""
+    lm = landmarks(L, W)
+    pts = [i for i in items if i.get("landmark") in lm]
+    lns = [i for i in items if i.get("line") in LINES]
+    pe = (np.linalg.norm(project(H, np.float64([p["img"] for p in pts])) - np.float64([lm[p["landmark"]] for p in pts]), axis=1)
+          if pts else np.zeros(0))
+    le = (np.abs([line_residual(l["line"], x, y, L, W)
+                  for (x, y), l in zip(project(H, np.float64([l["img"] for l in lns])), lns)]) if lns else np.zeros(0))
+    err = float(np.sqrt(np.mean(np.r_[pe ** 2, le ** 2]))) if len(pe) + len(le) else 0.0
+    allp = [p["img"] for p in pts] + [l["img"] for l in lns]
+    spread = 0.0
+    if len(allp) >= 3:
+        pp = project(H, np.float64(allp))
+        spread = float(cv2.contourArea(cv2.convexHull(np.float32(pp)))) / (L * W)
+    return {"error_m": round(err, 2), "spread": round(spread, 3)}

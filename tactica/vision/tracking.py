@@ -83,7 +83,19 @@ def run_tracking(video_path: str, cfg: AnalysisConfig, calibration: dict | None 
         calib_quality += f" ({len(anchors)} fotogramas)"
         if v.camera_mode == "moving" or len(anchors) > 1:
             # calibración manual: manda sobre el modelo automático (que puede equivocarse en este ángulo)
-            mapper = PitchMapper(L, W, None, anchors=anchors, use_motion=True)
+            camera = None
+            cam_d = (calibration or {}).get("camera")
+            if cam_d and cam_d.get("plausible", True):
+                from ..camera import Camera
+                try:
+                    camera = Camera.from_dict(cam_d)
+                    if abs(camera.L - L) > 0.5 or abs(camera.W - W) > 0.5:
+                        camera = None  # medidas cambiadas desde que se estimó: no fiable
+                except Exception:
+                    camera = None
+            mapper = PitchMapper(L, W, None, anchors=anchors, use_motion=True, camera=camera)
+            if camera is not None:
+                calib_quality += " · cámara fija estimada"
     else:
         kp_model = make_pitch_model(v)
         if kp_model or v.camera_mode == "moving":
