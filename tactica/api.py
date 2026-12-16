@@ -73,10 +73,11 @@ EVENT_TYPES = {"pass", "shot", "goal", "loss", "recovery", "foul", "set_piece", 
 
 # ---------------- autenticación ----------------
 def current_user(authorization: str | None = Header(None), x_tactica_token: str | None = Header(None),
-                 token: str | None = Query(None)):
+                 token: str | None = Query(None), tt: str | None = Query(None)):
     # el proxy de Colab usa la cabecera Authorization para su propio acceso: se prueban todas las vías
     u = None
-    for tok in (x_tactica_token, token, (authorization or "").removeprefix("Bearer ").strip()):
+    # «tt» en la URL: el proxy de Colab se queda el parámetro «token» para sí
+    for tok in (x_tactica_token, tt, token, (authorization or "").removeprefix("Bearer ").strip()):
         if tok:
             u = db.user_by_token(tok)
             if u:

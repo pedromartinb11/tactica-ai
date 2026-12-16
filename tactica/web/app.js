@@ -261,7 +261,7 @@ const App = {
       ? `<h3>Detección automática del campo</h3><p class="tiny" id="cautos">Comprobando…</p>
          <p class="tiny muted">La app reconoce las líneas en cada fotograma y sigue a la cámara aunque gire, haga zoom o cambie de campo. Mueve la barra a varios minutos: las líneas verdes deben encajar con las del campo.</p>`
       : `<h3>Detección automática del campo: no activada</h3><p class="tiny muted">Para que la app reconozca las líneas sola mientras la cámara se mueve, ejecuta una vez la celda «Modelo del campo» del cuaderno de Colab y reinicia la app. Mientras tanto, usa la calibración manual.</p>`;
-    const load = () => { c.overlay = null; img.src = `/api/matches/${m.id}/frame?t=${c.t}&token=${this.token}`; };
+    const load = () => { c.overlay = null; img.src = `/api/matches/${m.id}/frame?t=${c.t}&tt=${this.token}`; };
     img.onerror = () => { if ($("#cautos")) $("#cautos").innerHTML = "⚠ No se pudo leer ese fotograma del vídeo. Prueba otro momento de la barra o mira «Diagnóstico» arriba."; };
     img.onload = async () => {
       this.drawCalib();
@@ -347,7 +347,7 @@ const App = {
   },
   videoHTML() {
     if (!this.result.has_video) return `<div class="card muted">Este partido no tiene vídeo (demo). Usa la Vista 2D para ver las jugadas.</div>`;
-    return `<video id="vid" class="video" controls preload="metadata" src="${this.match.video_url}?token=${this.token}"></video>`;
+    return `<video id="vid" class="video" controls preload="metadata" src="${this.match.video_url}?tt=${this.token}"></video>`;
   },
   play(start, end) {
     const v = $("#vid");
@@ -356,7 +356,7 @@ const App = {
     v.ontimeupdate = () => { if (end && v.currentTime >= end) { v.pause(); v.ontimeupdate = null; } };
     v.scrollIntoView({ behavior: "smooth", block: "center" });
   },
-  download(start, end, name) { window.open(`/api/matches/${this.match.id}/clip?start=${start}&end=${end}&name=${encodeURIComponent(name)}&token=${this.token}`); },
+  download(start, end, name) { window.open(`/api/matches/${this.match.id}/clip?start=${start}&end=${end}&name=${encodeURIComponent(name)}&tt=${this.token}`); },
   async reel(clips, title) {
     if (!clips.length) return this.toast("No hay clips");
     this.toast(`Generando compilación de ${clips.length} clips…`);
