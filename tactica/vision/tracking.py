@@ -68,10 +68,14 @@ def run_tracking(video_path: str, cfg: AnalysisConfig, calibration: dict | None 
     kfs = (calibration or {}).get("keyframes") or ([calibration] if calibration and calibration.get("image_points") else [])
     anchors = []
     for kf in kfs:
-        if len(kf.get("image_points", [])) >= 4:
+        if kf.get("H") is not None:  # calibración con puntos + líneas ya ajustada
+            H_k, e_k = np.array(kf["H"], float), float(kf.get("error_m") or 0)
+        elif len(kf.get("image_points", [])) >= 4:
             H_k, e_k = homography_from_points(kf["image_points"], kf["pitch_points"])
-            anchors.append((read_frame(video_path, kf.get("t", 0.0)), H_k))
-            calib_err = e_k if calib_err is None else max(calib_err, e_k)
+        else:
+            continue
+        anchors.append((read_frame(video_path, kf.get("t", 0.0)), H_k))
+        calib_err = e_k if calib_err is None else max(calib_err, e_k)
     mapper = None
     if anchors:
         H_calib = anchors[0][1]

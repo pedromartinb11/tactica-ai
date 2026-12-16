@@ -340,7 +340,8 @@ def get_landmarks(length: float = 105.0, width: float = 68.0):
 
 class CalibPoint(BaseModel):
     img: list[float]
-    landmark: str
+    landmark: str | None = None   # punto conocido
+    line: str | None = None       # o un punto cualquiera sobre una línea conocida
 
 
 class Calibration(BaseModel):
@@ -357,40 +358,89 @@ def _keyframes(cal: dict | None) -> list[dict]:
     return [cal] if cal.get("image_points") else []
 
 
+def _fit_kf(items: list[dict], L: float, W: float, t: float, estimate: bool = True) -> dict:
+    from .calibration import fit
+    r = fit(items, L, W, estimate_dims=estimate)
+    return {"t": round(t, 2), "items": items, "H": r["H"].tolist(), "error_m": r["error_m"], "spread": r["spread"],
+            "L_est": r["L"], "W_est": r["W"], "n": len(items)}
+
+
+def _kf_summary(kfs):
+    return [{"t": k["t"], "n": k.get("n", len(k.get("landmarks", []))), "error_m": k.get("error_m")} for k in kfs]
+
+
 @app.post("/api/matches/{mid}/calibration")
 def calibrate(mid: int, c: Calibration, u=Depends(current_user)):
-    """Guarda (o sustituye) la calibración de UN fotograma clave. Se pueden calibrar varios:
-    con cámara que gira, uno mirando a cada zona del campo."""
+    """Guarda (o sustituye) la calibración de UN fotograma clave, con puntos y clics sobre líneas.
+    Con cámara que gira se calibran varios (uno por zona). También estima las medidas reales del campo."""
     import numpy as np
+    from .calibration import LINES
     from .pitch import pitch_polylines, project_polylines
     m = _match(mid, u)
     cfg = AnalysisConfig.from_dict(json.loads(m["config"]))
     L, W = cfg.pitch.length, cfg.pitch.width
     lm = landmarks(L, W)
+    items = []
+    for p in c.points:
+        if p.landmark and p.landmark in lm:
+            items.append({"img": p.img, "landmark": p.landmark})
+        elif p.line and p.line in LINES:
+            items.append({"img": p.img, "line": p.line})
+        else:
+            raise HTTPException(400, "Punto o línea desconocidos")
     try:
-        img = [p.img for p in c.points]
-        pitch = [lm[p.landmark] for p in c.points]
-        H, err = homography_from_points(img, pitch)
-    except (KeyError, ValueError) as e:
+        kf = _fit_kf(items, L, W, c.t)
+    except ValueError as e:
         raise HTTPException(400, f"Calibración no válida: {e}")
-    hull = cv2.convexHull(np.float32(pitch))
-    spread = float(cv2.contourArea(hull)) / (L * W)
     warning = None
-    if spread < 0.06:
-        warning = ("Los puntos están muy juntos: fuera de esa zona las líneas saldrán torcidas. "
-                   "Marca puntos repartidos por todo lo que se ve (área, media luna, medio campo, círculo).")
-    kf = {"t": round(c.t, 2), "image_points": img, "pitch_points": pitch,
-          "landmarks": [p.landmark for p in c.points], "error_m": round(err, 2), "spread": round(spread, 3)}
-    kfs = [k for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None)
-           if abs(k["t"] - c.t) > 0.5]
+    if kf["spread"] < 0.06:
+        warning = ("Los clics están muy juntos: fuera de esa zona las líneas saldrán torcidas. Marca también la "
+                   "banda cercana (con clics sobre la línea) y la línea de medio campo o el área.")
+    kfs = [k for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None) if abs(k["t"] - c.t) > 0.5]
     kfs = sorted(kfs + [kf], key=lambda k: k["t"])
     db.update_match(mid, calibration={"keyframes": kfs})
+    err = kf["error_m"]
     quality = "buena" if err < 1 else ("aceptable" if err < 2.5 else "mala")
     if warning and quality == "buena":
         quality = "dudosa"
-    lines = project_polylines(H, pitch_polylines(L, W), pitch)
-    return {"error_m": round(err, 2), "quality": quality, "lines": lines, "warning": warning,
-            "keyframes": [{"t": k["t"], "n": len(k["landmarks"]), "error_m": k["error_m"]} for k in kfs]}
+    H = np.array(kf["H"])
+    suggestion = None
+    plausible = 85 <= kf["L_est"] <= 112 and 45 <= kf["W_est"] <= 78 and err < 1.5
+    if plausible and (abs(kf["L_est"] - L) > 1.5 or abs(kf["W_est"] - W) > 1.5):
+        suggestion = {"L": kf["L_est"], "W": kf["W_est"]}
+    Ld, Wd = (kf["L_est"], kf["W_est"])
+    ref = [lm[i["landmark"]] for i in items if i.get("landmark")]
+    lines = project_polylines(H, pitch_polylines(Ld, Wd), ref)
+    return {"error_m": err, "quality": quality, "lines": lines, "warning": warning, "dims_suggestion": suggestion,
+            "keyframes": _kf_summary(kfs)}
+
+
+class Dims(BaseModel):
+    L: float = Field(ge=40, le=130)
+    W: float = Field(ge=25, le=100)
+
+
+@app.post("/api/matches/{mid}/pitchdims")
+def set_pitch_dims(mid: int, d: Dims, u=Depends(current_user)):
+    """Cambia las medidas del campo y recalcula todos los fotogramas calibrados con ellas."""
+    m = _match(mid, u)
+    cfg = json.loads(m["config"])
+    cfg["pitch"]["length"], cfg["pitch"]["width"] = round(d.L, 1), round(d.W, 1)
+    kfs = []
+    for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None):
+        if k.get("items"):
+            try:
+                kfs.append(_fit_kf(k["items"], d.L, d.W, k["t"], estimate=False))
+            except ValueError:
+                pass
+    db.update_match(mid, config=cfg, calibration={"keyframes": kfs} if kfs else None)
+    return {"ok": True, "keyframes": _kf_summary(kfs)}
+
+
+@app.get("/api/calib_lines")
+def calib_lines():
+    from .calibration import LINES
+    return LINES
 
 
 class KfDel(BaseModel):
@@ -402,7 +452,7 @@ def calibration_delete(mid: int, r: KfDel, u=Depends(current_user)):
     m = _match(mid, u)
     kfs = [k for k in _keyframes(json.loads(m["calibration"]) if m["calibration"] else None) if abs(k["t"] - r.t) > 0.5]
     db.update_match(mid, calibration={"keyframes": kfs} if kfs else None)
-    return {"keyframes": [{"t": k["t"], "n": len(k["landmarks"]), "error_m": k["error_m"]} for k in kfs]}
+    return {"keyframes": _kf_summary(kfs)}
 
 
 _PITCH_MODEL = {}

@@ -227,17 +227,18 @@ const App = {
     const m = this.match, cfg = m.config;
     const L = cfg.pitch.length, W = cfg.pitch.width;
     this.landmarks = await this.api(`/api/landmarks?length=${L}&width=${W}`);
+    this.lineNames = this.lineNames || await this.api("/api/calib_lines");
     // estado de calibración propio de cada partido: varios fotogramas clave, cada uno con sus puntos
     if (this.calib.mid !== m.id) {
       const kfs = ((m.calibration && (m.calibration.keyframes || (m.calibration.image_points ? [m.calibration] : []))) || [])
-        .map(k => ({ t: k.t, error: k.error_m, points: k.landmarks.map((lm, i) => ({ landmark: lm, img: k.image_points[i] })) }));
+        .map(k => ({ t: k.t, error: k.error_m, points: k.items || k.landmarks.map((lm, i) => ({ landmark: lm, img: k.image_points[i] })) }));
       this.calib = { mid: m.id, t: kfs.length ? kfs[0].t : Math.min(600, Math.floor((m.duration || 60) / 2)), kfs, sel: null, lines: null };
     }
     const c = this.calib;
     c.t = Math.min(c.t, Math.max(0, Math.floor((m.duration || 60) - 1)));
     el.innerHTML = `<div class="grid g-side">
       <div class="card"><h2>1. Calibra 2–4 fotogramas</h2>
-        <p class="muted tiny">La cámara gira, así que calibra un fotograma por zona: <b>mirando al área izquierda, al centro y al área derecha</b>. Para cada uno: elige un punto en el plano (derecha) y haz clic en ese punto de la imagen. Mínimo 4 puntos, mejor 6–8 repartidos (esquinas del área, media luna, círculo central, línea de medio campo…). Luego «Guardar este fotograma». La app sigue a la cámara entre ellos.</p>
+        <p class="muted tiny">La cámara gira, así que calibra un fotograma por zona: <b>mirando al área izquierda, al centro y al área derecha</b>. En cada uno: <b>puntos</b> (toca un círculo blanco del plano y luego ese punto en la imagen; mínimo 4) y <b>líneas</b> (toca una línea del plano —se ilumina— y haz 2–4 clics en cualquier sitio de esa línea en la imagen; muy útil con la banda cercana, el medio campo y el círculo). Luego «Guardar este fotograma». La app también calcula las medidas reales del campo.</p>
         <div class="row"><label style="margin:0">Momento</label><input type="range" id="ct" min="0" max="${Math.floor((m.duration || 60) - 1)}" value="${c.t}" class="grow" style="width:auto">
           <button class="small" id="cm5">−5 s</button><button class="small" id="cp5">+5 s</button><span id="ctl">${mmss(c.t)}</span></div>
         <div id="ckfs" class="chips" style="margin-top:8px"></div>
@@ -284,16 +285,21 @@ const App = {
     $("#cm5").onclick = () => { c.t = Math.max(0, c.t - 5); $("#ct").value = c.t; $("#ctl").textContent = mmss(c.t); load(); };
     $("#cp5").onclick = () => { c.t = Math.min(+$("#ct").max, c.t + 5); $("#ct").value = c.t; $("#ctl").textContent = mmss(c.t); load(); };
     img.onclick = e => {
-      if (!c.sel) return this.toast("Primero elige el punto en el plano");
+      if (!c.sel) return this.toast("Primero elige un punto o una línea en el plano");
       const r = img.getBoundingClientRect();
-      const x = (e.clientX - r.left) * img.naturalWidth / r.width, y = (e.clientY - r.top) * img.naturalHeight / r.height;
-      setPts(pts().filter(p => p.landmark !== c.sel).concat([{ landmark: c.sel, img: [Math.round(x), Math.round(y)] }]));
-      c.sel = null; c.lines = null; this.drawCalibSide(); this.drawCalib();
+      const xy = [Math.round((e.clientX - r.left) * img.naturalWidth / r.width), Math.round((e.clientY - r.top) * img.naturalHeight / r.height)];
+      if (c.sel.startsWith("line:")) {  // línea: se pueden hacer varios clics seguidos
+        setPts(pts().concat([{ line: c.sel.slice(5), img: xy }]));
+      } else {
+        setPts(pts().filter(p => p.landmark !== c.sel).concat([{ landmark: c.sel, img: xy }]));
+        c.sel = null;
+      }
+      c.lines = null; this.drawCalibSide(); this.drawCalib();
     };
     $("#cundo").onclick = () => { setPts(pts().slice(0, -1)); c.lines = null; this.drawCalibSide(); this.drawCalib(); };
     $("#cclr").onclick = () => { setPts([]); c.lines = null; this.drawCalibSide(); this.drawCalib(); };
     $("#csave").onclick = async () => {
-      if (pts().length < 4) return this.toast("Marca al menos 4 puntos en este fotograma");
+      if (pts().filter(p => p.landmark).length < 4) return this.toast("Marca al menos 4 puntos conocidos en este fotograma (además de las líneas)");
       try {
         const r = await this.api(`/api/matches/${m.id}/calibration`, { method: "POST", json: { t: c.t, points: pts() } });
         const p = pts();
@@ -301,7 +307,13 @@ const App = {
         c.tmp = null; c.lines = r.lines; this.drawCalib(); drawKfs();
         $("#cres").innerHTML = `Guardado. Error medio: <b>${r.error_m} m</b> · <span class="badge ${r.quality === "buena" ? "ok" : r.quality === "mala" ? "err" : "warn"}">${r.quality}</span>. Las líneas verdes deben caer sobre las blancas del campo.` +
           (r.warning ? `<div class="warn" style="margin-top:8px">⚠ ${esc(r.warning)}</div>` : "") +
+          (r.dims_suggestion ? `<div class="warn" style="margin-top:8px">📏 Por las líneas, el campo parece medir <b>${r.dims_suggestion.L} × ${r.dims_suggestion.W} m</b> (ahora: ${L} × ${W}). <button class="small" id="cdims">Usar estas medidas</button></div>` : "") +
           `<p class="muted">Ahora mueve la barra a otro momento en que la cámara mire a otra zona y calibra otro fotograma.</p>`;
+        if (r.dims_suggestion) $("#cdims").onclick = async () => {
+          await this.api(`/api/matches/${m.id}/pitchdims`, { method: "POST", json: r.dims_suggestion });
+          this.toast("Medidas actualizadas y fotogramas recalculados");
+          this.calib.mid = null; this.openMatch(m.id, "calibrar");
+        };
       } catch (e) { this.toast(e.message); }
     };
     if ($("#cauton")) $("#cauton").onclick = async () => {
@@ -342,13 +354,36 @@ const App = {
   drawCalibSide() {
     const L = this.match.config.pitch.length, W = this.match.config.pitch.width, c = this.calib;
     const pts = this._calibPts ? this._calibPts() : [];
-    const done = new Set(pts.map(p => p.landmark));
+    const done = new Set(pts.filter(p => p.landmark).map(p => p.landmark));
+    const usedLines = {};
+    pts.filter(p => p.line).forEach(p => usedLines[p.line] = (usedLines[p.line] || 0) + 1);
+    const cy = W / 2, pa = 20.16, ga = 9.16;
+    const G = {
+      touch_top: `M0 0 L${L} 0`, touch_bottom: `M0 ${W} L${L} ${W}`, halfway: `M${L / 2} 0 L${L / 2} ${W}`,
+      goal_left: `M0 0 L0 ${W}`, goal_right: `M${L} 0 L${L} ${W}`,
+      box_left_front: `M16.5 ${cy - pa} L16.5 ${cy + pa}`, box_right_front: `M${L - 16.5} ${cy - pa} L${L - 16.5} ${cy + pa}`,
+      box_left_top: `M0 ${cy - pa} L16.5 ${cy - pa}`, box_left_bottom: `M0 ${cy + pa} L16.5 ${cy + pa}`,
+      box_right_top: `M${L - 16.5} ${cy - pa} L${L} ${cy - pa}`, box_right_bottom: `M${L - 16.5} ${cy + pa} L${L} ${cy + pa}`,
+      six_left_front: `M5.5 ${cy - ga} L5.5 ${cy + ga}`, six_right_front: `M${L - 5.5} ${cy - ga} L${L - 5.5} ${cy + ga}`,
+      circle: `M${L / 2 - 9.15} ${cy} a9.15 9.15 0 1 0 18.3 0 a9.15 9.15 0 1 0 -18.3 0`,
+      arc_left: `M16.5 ${cy - 7.31} A9.15 9.15 0 0 1 16.5 ${cy + 7.31}`, arc_right: `M${L - 16.5} ${cy - 7.31} A9.15 9.15 0 0 0 ${L - 16.5} ${cy + 7.31}`,
+    };
+    const lines = Object.entries(G).map(([k, d]) => {
+      const on = c.sel === "line:" + k, used = usedLines[k];
+      return `<path d="${d}" fill="none" stroke="${on ? "#c6f24e" : used ? "#4fd18b" : "transparent"}" stroke-width="${on || used ? 0.9 : 2.6}" style="cursor:pointer;pointer-events:stroke" data-l="${k}"><title>${this.lineNames[k] || k}</title></path>`;
+    }).join("");
     const dots = Object.entries(this.landmarks).map(([k, [x, y]]) =>
       `<circle cx="${x}" cy="${y}" r="${c.sel === k ? 2.2 : 1.4}" fill="${c.sel === k ? "#c6f24e" : done.has(k) ? "#4fd18b" : "#fff"}" stroke="#000" stroke-width=".3" style="cursor:pointer" data-k="${k}"><title>${this.lmLabel(k)}</title></circle>`).join("");
-    $("#cpitch").innerHTML = pitchSVG(L, W, dots);
-    $("#cpitch").querySelectorAll("circle[data-k]").forEach(n => n.onclick = () => { c.sel = n.dataset.k; this.drawCalibSide(); });
-    $("#cplist").innerHTML = (c.sel ? `<p>Ahora haz clic en <b>${this.lmLabel(c.sel)}</b> en la imagen.</p>` : "<p class='muted'>Toca un punto blanco del plano (pasa el ratón para ver su nombre).</p>") +
-      `Este fotograma (${mmss(c.t)}): ${pts.length} puntos ` + pts.map(p => `<span class="badge">${this.lmLabel(p.landmark)}</span>`).join(" ");
+    $("#cpitch").innerHTML = pitchSVG(L, W, lines + dots);
+    $("#cpitch").querySelectorAll("[data-k]").forEach(n => n.onclick = () => { c.sel = n.dataset.k; this.drawCalibSide(); });
+    $("#cpitch").querySelectorAll("[data-l]").forEach(n => n.onclick = () => { c.sel = "line:" + n.dataset.l; this.drawCalibSide(); });
+    const selTxt = !c.sel ? "<p class='muted'>Toca un punto blanco o una línea del plano (pasa el ratón para ver el nombre).</p>"
+      : c.sel.startsWith("line:") ? `<p>Haz 2–4 clics en la imagen sobre <b>${this.lineNames[c.sel.slice(5)]}</b> (en cualquier parte de la línea). Cuando acabes, elige otra cosa.</p>`
+      : `<p>Ahora haz clic en <b>${this.lmLabel(c.sel)}</b> en la imagen.</p>`;
+    const nl = Object.values(usedLines).reduce((a, b) => a + b, 0);
+    $("#cplist").innerHTML = selTxt + `Este fotograma (${mmss(c.t)}): ${done.size} puntos · ${nl} clics en líneas ` +
+      [...done].map(k => `<span class="badge">${this.lmLabel(k)}</span>`).join(" ") + " " +
+      Object.entries(usedLines).map(([k, n]) => `<span class="badge ok">${this.lineNames[k]} ×${n}</span>`).join(" ");
   },
   drawCalib() {
     const img = $("#cimg"), cv = $("#ccv"); if (!img || !img.naturalWidth) return;
@@ -362,7 +397,7 @@ const App = {
     g.font = "12px sans-serif";
     for (const p of (this._calibPts ? this._calibPts() : [])) {
       g.fillStyle = "#c6f24e"; g.beginPath(); g.arc(p.img[0] * k, p.img[1] * k, 5, 0, 7); g.fill();
-      g.fillStyle = "#fff"; g.fillText(this.lmLabel(p.landmark), p.img[0] * k + 7, p.img[1] * k - 6);
+      g.fillStyle = "#fff"; g.fillText(p.landmark ? this.lmLabel(p.landmark) : "· " + (this.lineNames[p.line] || p.line), p.img[0] * k + 7, p.img[1] * k - 6);
     }
   },
 
