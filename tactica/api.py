@@ -33,6 +33,40 @@ if os.environ.get("TACTICA_EMBEDDED_WORKER", "1") == "1":
     from .worker import start_background
     start_background()
 
+# registro de errores en memoria para la página de diagnóstico
+import collections
+import logging
+import traceback as _tb
+
+_LOG = collections.deque(maxlen=200)
+
+
+class _RingHandler(logging.Handler):
+    def emit(self, record):
+        try:
+            _LOG.append(f"{time.strftime('%H:%M:%S')} {record.levelname} {record.name}: {self.format(record)}"[:3000])
+        except Exception:
+            pass
+
+
+_rh = _RingHandler(logging.WARNING)
+logging.getLogger().addHandler(_rh)
+logging.getLogger("tactica").setLevel(logging.INFO)
+logging.getLogger("tactica").addHandler(logging.NullHandler())
+
+
+@app.middleware("http")
+async def _log_errors(request: Request, call_next):
+    try:
+        resp = await call_next(request)
+    except Exception:
+        _LOG.append(f"{time.strftime('%H:%M:%S')} ERROR {request.method} {request.url.path}: {_tb.format_exc()[-2500:]}")
+        raise
+    if resp.status_code >= 500:
+        _LOG.append(f"{time.strftime('%H:%M:%S')} ERROR {request.method} {request.url.path} → {resp.status_code}")
+    return resp
+
+
 EVENT_TYPES = {"pass", "shot", "goal", "loss", "recovery", "foul", "set_piece", "dribble", "carry", "ball_out",
                "card", "save", "note"}
 
@@ -75,6 +109,32 @@ def do_login(r: Login):
     if not tok:
         raise HTTPException(401, "Email o contraseña incorrectos")
     return {"token": tok}
+
+
+@app.get("/api/diag")
+def diag(u=Depends(current_user)):
+    """Estado del servidor para diagnosticar problemas sin acceso a Colab."""
+    from .config import VisionConfig
+    v = VisionConfig()
+    info = {"python_ok": True}
+    try:
+        import torch
+        info["gpu"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "SIN GPU"
+    except Exception as e:
+        info["gpu"] = f"error: {e}"
+    env = {k: os.environ.get(k) for k in ("TACTICA_WEIGHTS", "TACTICA_BALL_WEIGHTS", "TACTICA_PITCH_WEIGHTS",
+                                          "TACTICA_PNL_DIR", "TACTICA_DATA", "TACTICA_IMPORT_DIR")}
+    models = {k: (os.path.exists(p_), round(os.path.getsize(p_) / 1e6, 1) if os.path.exists(p_) else None)
+              for k, p_ in env.items() if p_ and k.endswith("WEIGHTS")}
+    try:
+        pm = _pitch_model()
+        info["pitch_model"] = type(pm).__name__ if pm else "ninguno"
+    except Exception as e:
+        info["pitch_model"] = f"error al cargar: {e}"
+    ms = [{k: m_[k] for k in ("id", "title", "status", "progress", "message", "duration")}
+          for m_ in db.list_matches(u["club_id"])]
+    return {"servidor": info, "variables": env, "modelos (existe, MB)": models, "detector": v.weights,
+            "partidos": ms, "ultimos_errores": list(_LOG)[-40:]}
 
 
 @app.get("/api/me")

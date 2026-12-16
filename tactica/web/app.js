@@ -45,12 +45,19 @@ const App = {
     return opts.raw ? r : r.json();
   },
   toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(this._tt); this._tt = setTimeout(() => t.classList.remove("show"), 2800); },
+  async diag() {
+    clearInterval(this.poll);
+    const d = await this.api("/api/diag");
+    $("#view").innerHTML = `<h1>Diagnóstico</h1><p class="sub">Copia esta página entera y pásasela a Claude si algo falla.</p>
+      <div class="card"><pre id="diagtxt" style="white-space:pre-wrap;font-size:12px;margin:0">${esc(JSON.stringify(d, null, 2))}</pre></div>
+      <div class="row"><button class="primary" onclick="navigator.clipboard.writeText($('#diagtxt').textContent).then(()=>App.toast('Copiado'))">Copiar</button><button onclick="App.go('matches')">← Partidos</button></div>`;
+  },
   logout() { this.token = null; store("tactica_token", null); this.go("auth"); },
 
   async init() {
     if (!this.token) return this.go("auth");
     try { this.user = await this.api("/api/me"); } catch (e) { return; }
-    $("#who").innerHTML = `${esc(this.user.club)} · ${esc(this.user.email)} <button class="small" onclick="App.logout()">Salir</button>`;
+    $("#who").innerHTML = `${esc(this.user.club)} · ${esc(this.user.email)} <button class="small" onclick="App.diag()">Diagnóstico</button> <button class="small" onclick="App.logout()">Salir</button>`;
     const h = location.hash.match(/#m(\d+)/);
     if (h) this.openMatch(+h[1]); else this.go("matches");
   },
@@ -220,7 +227,10 @@ const App = {
     const m = this.match, cfg = m.config;
     const L = cfg.pitch.length, W = cfg.pitch.width;
     this.landmarks = await this.api(`/api/landmarks?length=${L}&width=${W}`);
+    // estado de calibración propio de cada partido (antes se arrastraba del partido anterior)
+    if (this.calib.mid !== m.id) this.calib = { mid: m.id, t: Math.min(600, Math.floor((m.duration || 60) / 2)), points: [], sel: null };
     const c = this.calib;
+    c.t = Math.min(c.t, Math.max(0, Math.floor((m.duration || 60) - 1)));
     if (m.calibration && !c.points.length) {
       c.t = m.calibration.t;
       c.points = m.calibration.landmarks.map((lm, i) => ({ landmark: lm, img: m.calibration.image_points[i] }));
@@ -252,6 +262,7 @@ const App = {
          <p class="tiny muted">La app reconoce las líneas en cada fotograma y sigue a la cámara aunque gire, haga zoom o cambie de campo. Mueve la barra a varios minutos: las líneas verdes deben encajar con las del campo.</p>`
       : `<h3>Detección automática del campo: no activada</h3><p class="tiny muted">Para que la app reconozca las líneas sola mientras la cámara se mueve, ejecuta una vez la celda «Modelo del campo» del cuaderno de Colab y reinicia la app. Mientras tanto, usa la calibración manual.</p>`;
     const load = () => { c.overlay = null; img.src = `/api/matches/${m.id}/frame?t=${c.t}&token=${this.token}`; };
+    img.onerror = () => { if ($("#cautos")) $("#cautos").innerHTML = "⚠ No se pudo leer ese fotograma del vídeo. Prueba otro momento de la barra o mira «Diagnóstico» arriba."; };
     img.onload = async () => {
       this.drawCalib();
       if (!c.auto) return;
