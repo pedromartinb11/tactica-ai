@@ -72,8 +72,10 @@ EVENT_TYPES = {"pass", "shot", "goal", "loss", "recovery", "foul", "set_piece", 
 
 
 # ---------------- autenticación ----------------
-def current_user(authorization: str | None = Header(None), token: str | None = Query(None)):
-    tok = (authorization or "").removeprefix("Bearer ").strip() or token
+def current_user(authorization: str | None = Header(None), x_tactica_token: str | None = Header(None),
+                 token: str | None = Query(None)):
+    # el proxy de Colab usa la cabecera Authorization para su propio acceso: va también en X-Tactica-Token
+    tok = x_tactica_token or (authorization or "").removeprefix("Bearer ").strip() or token
     u = db.user_by_token(tok) if tok else None
     if not u:
         raise HTTPException(401, "Sesión no válida")

@@ -37,10 +37,10 @@ const App = {
 
   async api(path, opts = {}) {
     const headers = opts.headers || {};
-    if (this.token) headers.Authorization = "Bearer " + this.token;
+    if (this.token) headers["X-Tactica-Token"] = this.token;
     if (opts.json !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
     const r = await fetch(path, { ...opts, headers });
-    if (r.status === 401) { this.logout(); throw new Error("Sesión caducada"); }
+    if (r.status === 401 && this.token && !path.startsWith("/api/auth/")) { this.logout(); throw new Error("Sesión caducada: vuelve a entrar"); }
     if (!r.ok) { let m = r.statusText; try { m = (await r.json()).detail || m; } catch (e) {} throw new Error(typeof m === "string" ? m : JSON.stringify(m)); }
     return opts.raw ? r : r.json();
   },
@@ -157,7 +157,7 @@ const App = {
       const m = JSON.parse(xhr.responseText); this.openMatch(m.id, "calibrar");
     };
     xhr.onerror = () => this.toast("Error de red al subir");
-    xhr.open("POST", "/api/matches"); xhr.setRequestHeader("Authorization", "Bearer " + this.token); xhr.send(fd);
+    xhr.open("POST", "/api/matches"); xhr.setRequestHeader("X-Tactica-Token", this.token); xhr.send(fd);
   },
   async demo() { const m = await this.api("/api/matches/demo", { method: "POST" }); this.openMatch(m.id); },
 
